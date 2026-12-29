@@ -370,6 +370,12 @@ const Story = (() => {
             setTimeout(() => btn.focus({ preventScroll: true }), 50);
         },
 
+        /** The guide's once-a-day reminder about Fact Dash. */
+        factsReminder() {
+            const minutes = Facts.goalMinutes();
+            return `Want a head start? ${minutes} minutes of ⚡ <b>Fact Dash</b> earns <b>+${Rewards.STARS.factDay} ⭐</b>, plus a star for every new fact you master!`;
+        },
+
         /**
          * What the guide says on the map: points her at the next boss to fight
          * (or the next unit to play to wake one up).
@@ -379,12 +385,6 @@ const Story = (() => {
          */
         guideLine(grade, units) {
             const w = this.world(grade);
-            if (typeof Facts !== 'undefined' && !Facts.goalReachedToday()) {
-                const left = Math.max(1, Math.ceil((Facts.DAILY_GOAL_MS - Facts.msToday()) / 60000));
-                return Facts.msToday() === 0
-                    ? `First, let's warm up with ⚡ <b>Fact Dash</b> — 10 minutes of quick + − × facts makes everything else easier!`
-                    : `Keep going in ⚡ <b>Fact Dash</b> — ${left} more minute${left === 1 ? '' : 's'} of facts today, then on to the bosses!`;
-            }
             const ready = units.find(u => Adaptive.isUnitUnlocked(u.id) && Adaptive.isBossUnlocked(u.id) && Adaptive.getBoss(u.id).wins === 0);
             if (ready) {
                 const b = BOSSES[ready.id];

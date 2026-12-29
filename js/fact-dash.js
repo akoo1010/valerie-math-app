@@ -1,6 +1,7 @@
 /* ===== FACT DASH ===== */
-/* Daily single-digit fact practice: quick rounds, a 60-second sprint, one-number
-   practice, the fact boss, and fact maps that light up as facts are mastered.
+/* Daily single-digit fact practice: quick rounds with a small goal and a ghost to
+   race, a 60-second sprint, one-number practice, the fact boss, the shield that
+   powers her up before unit bosses, and fact maps that light up as facts are mastered.
    The facts, tips and scheduling live in js/facts.js; this file is the screens. */
 /// <reference path="./types.js" />
 
@@ -10,6 +11,8 @@ const FactDash = (() => {
     const NEXT_DELAY_FAST = 250;    // pause after a ⚡ answer before the next fact
     const NEXT_DELAY_SLOW = 420;
     const SPRINT_MISS_MS = 1300;    // sprint shows the right answer this long, then moves on
+    const SHIELD_FACTS = 6;         // right answers that charge a boss shield
+    const SHIELD_MISS_MS = 1800;
 
     let origin = 'map';             // where Back on the home screen returns to
     let gridOp = 'x';
@@ -18,7 +21,7 @@ const FactDash = (() => {
     /**
      * @typedef {Object} FactRun
      * @property {'round'|'sprint'} mode
-     * @property {'+'|'-'|'x'|'mix'} op
+     * @property {FactMode} op
      * @property {number|null} family
      * @property {Fact[]} queue
      * @property {number} index
@@ -30,7 +33,13 @@ const FactDash = (() => {
      * @property {Fact[]} mastered
      * @property {number} streak
      * @property {number} bestStreak
-     * @property {boolean} reachedGoal
+     * @property {RoundGoal|null} goal rounds only, and not one-number practice
+     * @property {number|null} goalPaid stars paid for the goal, or null until it's met
+     * @property {number|null} ghostMs time to beat
+     * @property {boolean} beatGhost
+     * @property {number} activeMs time on facts so far, not counting the one on screen
+     * @property {number} factStars stars from newly mastered facts
+     * @property {boolean} reachedDaily today's minutes were finished in this run
      * @property {number} sprintLeftMs
      * @property {number} lastTick
      * @property {number|null} rafId
@@ -59,15 +68,15 @@ const FactDash = (() => {
     }
 
     function todayMeter() {
-        const ms = F.msToday();
-        const pct = Math.min(100, (ms / F.DAILY_GOAL_MS) * 100);
-        const minutes = Math.min(10, Math.floor(ms / 60000));
+        const goal = F.goalMinutes();
+        const done = F.goalReachedToday();
+        const pct = done ? 100 : (F.msToday() / (goal * 60000)) * 100;
         const streak = F.streak();
         return `
-            <div class="facts-today${pct >= 100 ? ' done' : ''}">
+            <div class="facts-today${done ? ' done' : ''}">
                 <div class="facts-today-head">
                     <b>Today</b>
-                    <span>${pct >= 100 ? '✅ 10 / 10 min' : `${minutes} / 10 min`}</span>
+                    <span>${done ? `✅ ${goal} / ${goal} min` : `${F.minutesToday()} / ${goal} min · +${Rewards.STARS.factDay} ⭐`}</span>
                     <span>${streak > 0 ? `🔥 ${streak}-day streak` : '🔥 Start a streak!'}</span>
                 </div>
                 <div class="facts-meter"><div class="facts-meter-fill" style="width:${pct}%"></div></div>
@@ -82,7 +91,7 @@ const FactDash = (() => {
         if (F.msToday() === 0) {
             return `Let's warm up! Fast facts make every big problem easier. We'll start with your 6s, 7s and 8s. 💪`;
         }
-        const left = Math.max(1, Math.ceil((F.DAILY_GOAL_MS - F.msToday()) / 60000));
+        const left = Math.max(1, Math.ceil(F.goalMinutes() - F.msToday() / 60000));
         return `${left} more minute${left === 1 ? '' : 's'} to hit today's goal!${tricky.length ? ` Watch out for ${tricky.join(', ')}.` : ''}`;
     }
 
@@ -90,23 +99,26 @@ const FactDash = (() => {
 
     function gridHTML(op) {
         const stats = F.stats();
-        const head = op === '-' ? n => `−${n}` : n => String(n);
+        // × and +: row a, column b. − and ÷: row = the second number, column = the answer.
+        const inverse = op === '-' || op === '/';
+        const example = op === '-' ? F.byKey('-:8:7') : F.byKey('/:8:7');
         let html = `<table class="fact-grid" aria-label="${escape(F.OP_NAME[op])} fact map"><thead><tr><th class="corner">${F.SYMBOL[op]}</th>`;
-        for (let c = 0; c <= 9; c++) html += `<th>${op === '-' ? c : c}</th>`;
+        for (let c = 0; c <= 9; c++) html += `<th>${c}</th>`;
         html += '</tr></thead><tbody>';
-        for (let r = 0; r <= 9; r++) {
-            html += `<tr><th>${head(r)}</th>`;
+        for (let r = op === '/' ? 1 : 0; r <= 9; r++) {
+            html += `<tr><th>${inverse ? F.SYMBOL[op] : ''}${r}</th>`;
             for (let c = 0; c <= 9; c++) {
-                // + and ×: row a, column b. −: row = number taken away, column = answer.
-                const fact = op === '-' ? F.byKey(`-:${c}:${r}`) : F.byKey(`${op}:${r}:${c}`);
+                const fact = F.byKey(inverse ? `${op}:${c}:${r}` : `${op}:${r}:${c}`);
                 const lv = F.levelOf(stats[fact.key]);
-                const label = lv === F.MASTERED ? (op === '-' ? fact.left : fact.answer) : '';
+                const label = lv === F.MASTERED ? (inverse ? fact.left : fact.answer) : '';
                 html += `<td class="lv-${F.LEVEL_NAME[lv]}${F.isFocus(fact) ? ' focus' : ''}" title="${escape(`${fact.text} = ${fact.answer} · ${F.LEVEL_NAME[lv]}`)}">${label}</td>`;
             }
             html += '</tr>';
         }
         html += '</tbody></table>';
-        if (op === '-') html += `<p class="fact-grid-note">Rows: the number taken away. Columns: the answer. A ⭐ square shows the starting number (15 in row −7, column 8 means 15 − 7 = 8).</p>`;
+        if (inverse) {
+            html += `<p class="fact-grid-note">Rows: the number ${op === '-' ? 'taken away' : 'you divide by'}. Columns: the answer. A gold square shows the starting number (${example.left} in row ${F.SYMBOL[op]}7, column 8 means ${example.text} = ${example.answer}).</p>`;
+        }
         return html;
     }
 
@@ -122,12 +134,12 @@ const FactDash = (() => {
                     <span class="facts-op-symbol">${F.SYMBOL[op]}</span>
                     <span class="facts-op-name">${F.OP_NAME[op]}</span>
                     <span class="facts-op-bar"><span style="width:${pct}%"></span></span>
-                    <span class="facts-op-count">⭐ ${c.mastered} / ${c.total} mastered</span>
+                    <span class="facts-op-count">🏅 ${c.mastered} / ${c.total}</span>
                 </button>`;
         };
         $('facts-home').innerHTML = `
             <h2 class="facts-title">⚡ Fact Dash</h2>
-            <p class="facts-sub">Single-digit + − × facts. Type fast, beat the ⚡ bar, light up your fact maps!</p>
+            <p class="facts-sub">Single-digit × ÷ + − facts. Beat the ⚡ bar, race your ghost, light up your fact maps!</p>
             <div class="guide-bubble static">
                 <span class="guide-emoji" aria-hidden="true">${g.emoji}</span>
                 <span class="guide-text"><b>${escape(g.name)}:</b> ${escape(guideLine())}</span>
@@ -139,7 +151,7 @@ const FactDash = (() => {
                 <button type="button" class="facts-op" onclick="FactDash.startRound('mix')">
                     <span class="facts-op-symbol">🔀</span>
                     <span class="facts-op-name">Mix it up</span>
-                    <span class="facts-op-count">All three, shuffled</span>
+                    <span class="facts-op-count">All four, shuffled</span>
                 </button>
             </div>
             <div class="facts-challenges">
@@ -147,7 +159,7 @@ const FactDash = (() => {
                     <div class="facts-section-title">⏱️ 60-Second Sprint</div>
                     <p>How many facts can you get in one minute?</p>
                     <div class="facts-chips">
-                        ${['+', '-', 'x', 'mix'].map(op => `
+                        ${[...F.OPS, 'mix'].map(op => `
                             <button type="button" class="facts-chip" onclick="FactDash.startSprint('${op}')">
                                 ${op === 'mix' ? '🔀' : F.SYMBOL[op]} <small>best ${F.sprintBest(op)}</small>
                             </button>`).join('')}
@@ -176,7 +188,7 @@ const FactDash = (() => {
                 <div class="fact-grid-wrap">${gridHTML(gridOp)}</div>
                 <div class="facts-legend">
                     <span><i class="lv-new"></i> new</span><span><i class="lv-learning"></i> learning</span>
-                    <span><i class="lv-almost"></i> almost</span><span><i class="lv-mastered"></i> ⭐ mastered</span>
+                    <span><i class="lv-almost"></i> almost</span><span><i class="lv-mastered"></i> 🏅 mastered</span>
                     <span><i class="focus-key"></i> 6s, 7s, 8s</span>
                 </div>
             </div>`;
@@ -184,15 +196,19 @@ const FactDash = (() => {
 
     // --- Playing -----------------------------------------------------------
 
-    function playMarkup(mode, op, family) {
+    function playMarkup({ mode, op, family, goal, ghostMs }) {
         return `
             <div class="fp-top">
                 <button type="button" class="btn-back fp-quit" onclick="FactDash.quit()">✕ Stop</button>
-                <div class="fp-progress"><div class="fp-progress-fill" id="fp-progress-fill"></div></div>
+                <div class="fp-progress">
+                    <div class="fp-progress-track"><div class="fp-progress-fill" id="fp-progress-fill"></div></div>
+                    ${ghostMs ? `<span class="fp-ghost" id="fp-ghost" title="Your ghost: ${Boss.formatMs(ghostMs)}" aria-hidden="true">👻</span>` : ''}
+                </div>
                 <div class="fp-status" id="fp-status"></div>
                 <div class="fp-streak" id="fp-streak"></div>
             </div>
-            <div class="fp-mode">${mode === 'sprint' ? '⏱️ Sprint · ' : ''}${escape(modeLabel(op, family))}</div>
+            <div class="fp-mode">${mode === 'sprint' ? '⏱️ Sprint · ' : ''}${escape(modeLabel(op, family))}${ghostMs ? ` · 👻 Your ghost: ${Boss.formatMs(ghostMs)}` : ''}</div>
+            ${goal ? '<div class="fp-goal" id="fp-goal"></div>' : ''}
             <div class="fp-card" id="fp-card">
                 <div class="fp-fact">
                     <span class="fp-num" id="fp-left"></span>
@@ -206,7 +222,7 @@ const FactDash = (() => {
                 <div class="fp-feedback" id="fp-feedback" aria-live="polite"></div>
             </div>
             <div class="fp-toast" id="fp-toast" role="status"></div>
-            <p class="fp-help">Just type the answer — it checks itself. Beat the ⚡ bar (3 seconds) to count toward ⭐ mastery. Esc to stop.</p>`;
+            <p class="fp-help">Just type the answer — it checks itself. Beat the ⚡ bar (3 seconds) to count toward 🏅 mastery. Esc to stop.</p>`;
     }
 
     function clearTimers() {
@@ -247,6 +263,38 @@ const FactDash = (() => {
             streak.textContent = run.streak >= 3 ? `🔥 ${run.streak}` : '';
             fill.style.width = `${(run.index / run.queue.length) * 100}%`;
         }
+        updateGoal();
+    }
+
+    function updateGoal() {
+        const el = $('fp-goal');
+        if (!el || !run.goal) return;
+        const { goal, goalPaid } = run;
+        const count = Math.min(F.goalCount(goal, run), goal.target);
+        const stars = F.goalStars();
+        el.classList.toggle('met', goalPaid !== null);
+        el.textContent = goalPaid !== null
+            ? `🎯 ${goal.text} ✓`
+            : `🎯 ${goal.text}${goal.target > 1 ? ` · ${count}/${goal.target}` : ''}${stars ? ` · +${stars} ⭐` : ''}`;
+    }
+
+    /** Pay the round's goal the moment she reaches it. */
+    function checkGoal() {
+        if (!run.goal || run.goalPaid !== null || F.goalCount(run.goal, run) < run.goal.target) return;
+        run.goalPaid = F.payGoal();
+        updateGoal();
+        toast(`🎯 Goal met!${run.goalPaid ? ` +${run.goalPaid} ⭐` : ''}`);
+    }
+
+    /** Time on facts so far, counting the one on screen. */
+    function elapsedMs() {
+        return run.activeMs + (run.shownAt ? Math.min(performance.now() - run.shownAt, F.MAX_COUNTED_MS) : 0);
+    }
+
+    /** The ghost runs along the progress bar at the pace of her best recent round. */
+    function moveGhost() {
+        const ghost = $('fp-ghost');
+        if (run && ghost) ghost.style.left = `${Math.min(1, elapsedMs() / run.ghostMs) * 100}%`;
     }
 
     function showFact() {
@@ -289,11 +337,12 @@ const FactDash = (() => {
     function bankTime() {
         if (!run || !run.fact || !run.shownAt) return;
         const { reachedNow } = F.addTime(performance.now() - run.shownAt);
+        run.activeMs = elapsedMs();
         run.shownAt = 0;
         if (reachedNow) {
-            run.reachedGoal = true;
+            run.reachedDaily = true;
             AudioManager.fanfare();
-            toast(`🎉 Today's 10 minutes are done! Keep going or take a break.`);
+            toast(`🎉 Today's ${F.goalMinutes()} minutes are done! +${Rewards.STARS.factDay} ⭐`);
         }
     }
 
@@ -323,9 +372,10 @@ const FactDash = (() => {
         const input = /** @type {HTMLInputElement} */ ($('fp-input'));
         input.readOnly = true;
 
-        const { before, after } = F.recordAnswer(fact, correct, ms);
+        const { newlyMastered, stars } = F.recordAnswer(fact, correct, ms);
         run.results.push({ fact, correct, ms });
-        if (after === F.MASTERED && before !== F.MASTERED && !run.mastered.includes(fact)) run.mastered.push(fact);
+        run.factStars += stars;
+        if (newlyMastered) run.mastered.push(fact);
 
         if (correct) {
             const fast = ms <= F.FAST_MS;
@@ -335,8 +385,9 @@ const FactDash = (() => {
             $('fp-mark').textContent = fast ? '⚡' : '✓';
             $('fp-mark').className = `fp-mark ${fast ? 'fast' : 'slow'}`;
             if (fast) AudioManager.ding(); else AudioManager.pop();
-            if (after === F.MASTERED && before !== F.MASTERED) toast(`⭐ ${fact.text} = ${fact.answer} is MASTERED!`);
+            if (newlyMastered) toast(`🏅 ${fact.text} = ${fact.answer} is MASTERED!${stars ? ` +${stars} ⭐` : ''}`);
             updateTop();
+            checkGoal();
             run.nextTimer = setTimeout(advance, fast ? NEXT_DELAY_FAST : NEXT_DELAY_SLOW);
             return;
         }
@@ -423,27 +474,34 @@ const FactDash = (() => {
 
     /**
      * @param {'round'|'sprint'} mode
-     * @param {'+'|'-'|'x'|'mix'} op
+     * @param {FactMode} op
      * @param {number|null} family
      */
     function begin(mode, op, family) {
         stop();
+        const stats = F.stats(), today = F.dayNumber();
+        const queue = mode === 'round' ? F.buildRound({ op, stats, today, family }) : [];
+        // One-number practice is for drilling a weak spot, so it has no race and no goal
+        const fullRound = mode === 'round' && family === null;
+        const ghostMs = fullRound ? F.ghostMs(op) : null;
         run = {
-            mode, op, family,
-            queue: mode === 'round' ? F.buildRound({ op, stats: F.stats(), today: F.dayNumber(), family }) : [],
+            mode, op, family, queue,
             index: 0, fact: null, shownAt: 0, phase: 'wait',
             results: [], retries: {}, mastered: [],
-            streak: 0, bestStreak: 0, reachedGoal: false,
+            streak: 0, bestStreak: 0,
+            goal: fullRound ? F.pickGoal({ queue, stats, today, ghostMs }) : null, goalPaid: null,
+            ghostMs, beatGhost: false, activeMs: 0, factStars: 0, reachedDaily: false,
             sprintLeftMs: SPRINT_MS, lastTick: 0,
             rafId: null, clockId: null, nextTimer: null, lastKey: null
         };
-        $('facts-play').innerHTML = playMarkup(mode, op, family);
+        $('facts-play').innerHTML = playMarkup(run);
         const input = $('fp-input');
         input.addEventListener('input', onInput);
         input.addEventListener('keydown', onKeydown);
         App.showScreen('screen-facts-play');
         AudioManager.click();
         if (mode === 'sprint') startClock();
+        else if (ghostMs) run.clockId = setInterval(moveGhost, 250);
         showFact();
     }
 
@@ -455,11 +513,34 @@ const FactDash = (() => {
             .map(f => `<span class="fs-chip ${cls}">${escape(f.text)} = ${f.answer}</span>`).join('');
     }
 
+    /** What this run earned, for the summary. @param {{label: string, stars: number}[]} [extra] */
+    function starLines(extra = []) {
+        const n = run.mastered.length;
+        return [
+            { label: `🏅 ${n} fact${n === 1 ? '' : 's'} mastered`, stars: run.factStars },
+            ...extra,
+            { label: `Today's ${F.goalMinutes()} minutes`, stars: run.reachedDaily ? Rewards.STARS.factDay : 0 }
+        ];
+    }
+
+    /** How the race against her ghost went. */
+    function raceLine(r, accuracy) {
+        if (r.family !== null) return '';
+        const time = Boss.formatMs(r.activeMs);
+        if (accuracy < F.GHOST_MIN_ACCURACY) return r.ghostMs ? '👻 Get 80% right to race your ghost.' : '';
+        if (!r.ghostMs) return `👻 You finished in <b>${time}</b>. Next time, race your ghost!`;
+        const gap = Math.max(1, Math.round(Math.abs(r.ghostMs - r.activeMs) / 1000));
+        const seconds = `${gap} second${gap === 1 ? '' : 's'}`;
+        return r.beatGhost
+            ? `👻 <b>${time}</b>! You beat your ghost by ${seconds}!`
+            : `👻 <b>${time}</b>. Your ghost was ${seconds} faster${gap <= 5 ? '. So close!' : '.'}`;
+    }
+
     function finishCelebration() {
-        if (run.reachedGoal && !F.celebratedToday()) {
+        if (run.reachedDaily && !F.celebratedToday()) {
             F.markCelebrated();
             setTimeout(() => { Animations.celebrate(); Animations.emojiRain(['⚡', '⭐', '🔥', '🎉']); }, 200);
-            return `<div class="fs-goal">🎉 Today's 10 minutes are DONE! ${F.streak() > 1 ? `🔥 ${F.streak()}-day streak!` : 'Come back tomorrow to start a streak! 🔥'}</div>`;
+            return `<div class="fs-goal">🎉 Today's ${F.goalMinutes()} minutes are DONE! ${F.streak() > 1 ? `🔥 ${F.streak()}-day streak!` : 'Come back tomorrow to start a streak! 🔥'}</div>`;
         }
         return '';
     }
@@ -474,6 +555,12 @@ const FactDash = (() => {
         const fast = r.results.filter(x => x.correct && x.ms <= F.FAST_MS).length;
         const missed = r.results.filter(x => !x.correct).map(x => x.fact);
         const accuracy = answered ? correct / answered : 0;
+        if (r.family === null && accuracy >= F.GHOST_MIN_ACCURACY) {
+            r.beatGhost = r.ghostMs !== null && r.activeMs < r.ghostMs;
+            F.recordRoundTime(r.op, r.activeMs);
+        }
+        checkGoal(); // the ghost race is only decided here
+        const race = raceLine(r, accuracy);
         const next = r.family !== null ? r.op : F.recommendOp();
         const goalBand = finishCelebration();
         AudioManager[accuracy >= 0.9 ? 'fanfare' : 'star']();
@@ -487,9 +574,13 @@ const FactDash = (() => {
                     <div class="fs-stat"><b>${fast}</b><span>⚡ under 3 sec</span></div>
                     <div class="fs-stat"><b>${r.bestStreak}</b><span>🔥 best streak</span></div>
                 </div>
-                ${r.mastered.length ? `<div class="fs-row"><div class="fs-row-title">⭐ New facts mastered</div>${chips(r.mastered, 'gold')}</div>` : ''}
-                ${missed.length ? `<div class="fs-row"><div class="fs-row-title">🎯 These come back next round</div>${chips(missed, 'warn')}</div>` : ''}
+                ${race ? `<p class="fs-race${r.beatGhost ? ' won' : ''}">${race}</p>` : ''}
+                ${r.goal && r.goalPaid === null ? `<p class="fs-sub">🎯 Goal: ${escape(r.goal.text)}${r.goal.target > 1 ? ` (${F.goalCount(r.goal, r)}/${r.goal.target})` : ''}. Try again next round!</p>` : ''}
+                ${r.mastered.length ? `<div class="fs-row"><div class="fs-row-title">🏅 New facts mastered</div>${chips(r.mastered, 'gold')}</div>` : ''}
+                ${missed.length ? `<div class="fs-row"><div class="fs-row-title">🔁 These come back next round</div>${chips(missed, 'warn')}</div>` : ''}
                 ${goalBand}
+                ${Rewards.earnedHTML(starLines([{ label: `🎯 ${r.goal ? r.goal.text : ''}`, stars: r.goalPaid || 0 }]),
+                    r.goal && r.goalPaid === 0 ? "🎯 Goal met! You've earned all of today's goal stars." : '')}
                 ${todayMeter()}
                 <div class="fs-buttons">
                     <button type="button" class="btn btn-start" id="fs-next" onclick="FactDash.startRound('${next}'${r.family !== null ? `, ${r.family}` : ''})">▶ Next round: ${escape(modeLabel(next, r.family))}</button>
@@ -509,6 +600,8 @@ const FactDash = (() => {
         const fast = r.results.filter(x => x.correct && x.ms <= F.FAST_MS).length;
         const previous = F.sprintBest(r.op);
         const isBest = F.recordSprint(r.op, correct);
+        // The first sprint only sets the score to beat
+        const bestStars = isBest && previous > 0 ? Rewards.earn(Rewards.STARS.sprintBest) : 0;
         const goalBand = finishCelebration();
         if (isBest && correct > 0) {
             AudioManager.fanfare();
@@ -527,6 +620,7 @@ const FactDash = (() => {
                     <div class="fs-stat"><b>${r.results.length - correct}</b><span>missed</span></div>
                 </div>
                 ${goalBand}
+                ${Rewards.earnedHTML(starLines([{ label: '🏆 New sprint best', stars: bestStars }]))}
                 ${todayMeter()}
                 <div class="fs-buttons">
                     <button type="button" class="btn btn-start" id="fs-next" onclick="FactDash.startSprint('${r.op}')">⏱️ Sprint again</button>
@@ -535,6 +629,95 @@ const FactDash = (() => {
             </div>`;
         run = null;
         setTimeout(() => $('fs-next')?.focus({ preventScroll: true }), 60);
+    }
+
+    /** Records facts answered in a boss battle or shield charge, and keeps track of the stars they earn. */
+    function createTally() {
+        let mastered = 0, stars = 0, dayStars = 0;
+        return {
+            add(fact, correct, ms) {
+                const result = F.recordAnswer(fact, correct, ms);
+                if (result.newlyMastered) mastered++;
+                stars += result.stars;
+                if (F.addTime(ms).reachedNow) dayStars = Rewards.STARS.factDay;
+            },
+            lines() {
+                return [
+                    { label: `🏅 ${mastered} fact${mastered === 1 ? '' : 's'} mastered`, stars },
+                    { label: `Today's ${F.goalMinutes()} Fact Dash minutes`, stars: dayStars }
+                ];
+            }
+        };
+    }
+
+    /**
+     * Charge a boss shield: a few right × and ÷ facts, with no clock. It can't be
+     * failed (a miss shows the answer and moves on), so facts power up a battle
+     * instead of standing in its way. Counts as fact practice like any other.
+     *
+     * @param {HTMLElement} el where to draw it
+     * @param {(earned: {label: string, stars: number}[]) => void} onCharged
+     */
+    function chargeShield(el, onCharged) {
+        const tally = createTally();
+        let right = 0, shownAt = 0, waiting = false;
+        /** @type {Fact|null} */
+        let fact = null;
+        el.innerHTML = `
+            <p class="shield-title">🛡️ Get ${SHIELD_FACTS} facts right to charge your shield!</p>
+            <div class="shield-pips" role="img"></div>
+            <div class="fp-fact">
+                <span class="shield-problem"></span> <span class="fp-eq">=</span>
+                <input class="fp-input" type="text" inputmode="numeric" maxlength="2" autocomplete="off" aria-label="Your answer">
+            </div>
+            <p class="shield-note" aria-live="polite"></p>`;
+        const input = el.querySelector('input');
+        const pips = el.querySelector('.shield-pips');
+        const note = el.querySelector('.shield-note');
+
+        const showPips = () => {
+            pips.innerHTML = Array.from({ length: SHIELD_FACTS }, (_, i) => `<i${i < right ? ' class="on"' : ''}></i>`).join('');
+            pips.setAttribute('aria-label', `${right} of ${SHIELD_FACTS}`);
+        };
+        const next = () => {
+            if (!el.isConnected) return; // she left the battle
+            if (right >= SHIELD_FACTS) { onCharged(tally.lines()); return; }
+            fact = F.pickSprintFact({ op: ['x', '/'], stats: F.stats(), lastKey: fact && fact.key });
+            el.querySelector('.shield-problem').textContent = fact.text;
+            note.textContent = '';
+            input.value = '';
+            input.className = 'fp-input';
+            waiting = false;
+            shownAt = performance.now();
+            input.focus({ preventScroll: true });
+        };
+        const answer = () => {
+            if (waiting || input.value === '') return;
+            waiting = true;
+            const correct = Number(input.value) === fact.answer;
+            tally.add(fact, correct, performance.now() - shownAt);
+            input.classList.add(correct ? 'ok' : 'bad');
+            if (correct) {
+                right++;
+                AudioManager.ding();
+                showPips();
+            } else {
+                AudioManager.incorrect();
+                note.innerHTML = `${escape(fact.text)} = <b>${fact.answer}</b>`;
+            }
+            setTimeout(next, correct ? NEXT_DELAY_FAST : SHIELD_MISS_MS);
+        };
+        input.addEventListener('input', () => {
+            input.value = input.value.replace(/\D/g, '').slice(0, 2);
+            if (input.value.length >= String(fact.answer).length) answer();
+        });
+        input.addEventListener('keydown', e => {
+            if (e.key !== 'Enter') return;
+            e.preventDefault();
+            answer();
+        });
+        showPips();
+        next();
     }
 
     /** Stop a round or sprint in progress (time spent so far is kept). */
@@ -572,15 +755,17 @@ const FactDash = (() => {
             else App.showMap();
         },
 
+        chargeShield,
+
         /**
-         * @param {'+'|'-'|'x'|'mix'} [op] defaults to the recommended operation
+         * @param {FactMode} [op] defaults to the recommended operation
          * @param {number|null} [family] practice only facts with this number
          */
         startRound(op, family = null) {
             begin('round', op || F.recommendOp(), family);
         },
 
-        /** @param {'+'|'-'|'x'|'mix'} op */
+        /** @param {FactMode} op */
         startSprint(op) {
             begin('sprint', op, null);
         },
@@ -591,6 +776,7 @@ const FactDash = (() => {
             let i = 0;
             const zapped = [];
             const missed = [];
+            const earned = createTally();
             Boss.startCustom({
                 theme: 'gd',
                 boss: Story.FACT_BOSS,
@@ -604,13 +790,13 @@ const FactDash = (() => {
                 },
                 record(isCorrect, usedMs, question) {
                     const fact = F.byKey(question.factKey);
-                    F.recordAnswer(fact, isCorrect, usedMs);
-                    F.addTime(usedMs);
+                    earned.add(fact, isCorrect, usedMs);
                     (isCorrect ? zapped : missed).push(fact);
                 },
                 results(s) {
                     const record = F.recordBoss(s.won, s.activeMs);
                     const best = F.bossRecord().bestMs;
+                    const lines = [...earned.lines(), ...Boss.payWin(s.boss, record)];
                     return `
                         <div class="boss-result ${s.won ? 'win' : 'lose'}">
                             <div class="boss-result-emoji" aria-hidden="true">${s.boss.emoji}</div>
@@ -626,6 +812,7 @@ const FactDash = (() => {
                                 ${record.newRecord ? `<div class="boss-badge record">⏱️ NEW BEST TIME! (old best ${Boss.formatMs(record.previousBestMs)})</div>` : (best ? `<div class="boss-best">⏱️ Best time: ${Boss.formatMs(best)}</div>` : '')}` : ''}
                             ${zapped.length ? `<div class="fs-row"><div class="fs-row-title">⚡ Facts you zapped</div>${chips(zapped, 'gold')}</div>` : ''}
                             ${missed.length ? `<div class="fs-row"><div class="fs-row-title">🎯 Practice these</div>${chips(missed, 'warn')}</div>` : ''}
+                            ${Rewards.earnedHTML(lines)}
                             <div class="results-buttons">
                                 <button class="btn btn-boss" onclick="FactDash.startBoss()">${s.won ? '⚔️ Rematch — beat your time' : '⚔️ Try Again'}</button>
                                 <button class="btn btn-success" onclick="FactDash.open()">⚡ Fact Dash</button>
@@ -646,10 +833,10 @@ const FactDash = (() => {
 
         isRunning() { return run !== null; },
 
-        /** @param {'+'|'-'|'x'} op */
+        /** @param {FactOp} op */
         setGridOp(op) { gridOp = op; AudioManager.click(); renderHome(); },
 
-        /** @param {'+'|'-'|'x'} op */
+        /** @param {FactOp} op */
         setFamilyOp(op) { familyOp = op; AudioManager.click(); renderHome(); }
     };
 })();

@@ -517,7 +517,7 @@ function checkGenerators() {
                                 question = vm.runInContext(
                                     '__exercises[__exerciseIndex].generate(__difficulty, __modality)',
                                     context,
-                                    { timeout: 200 }
+                                    { timeout: 2000 } // generous: only an endless loop should hit this
                                 );
                             } catch (error) {
                                 failures.push(`${label}: generate failed: ${error.message}`);
@@ -550,19 +550,16 @@ function checkFacts() {
     const all = F.allFacts();
     const fail = (fact, msg) => failures.push(`js/facts.js ${fact ? fact.key : ''}: ${msg}`);
 
-    if (all.length !== 300) fail(null, `expected 300 facts, found ${all.length}`);
+    if (all.length !== 390) fail(null, `expected 390 facts, found ${all.length}`);
     if (new Set(all.map(f => f.key)).size !== all.length) fail(null, 'duplicate fact keys');
 
     for (const f of all) {
         const symbol = F.SYMBOL[f.op];
-        const expected = f.op === '+' ? f.a + f.b : f.op === '-' ? f.a : f.a * f.b;
-        if (f.answer !== expected) fail(f, `answer ${f.answer}, expected ${expected}`);
-        if (f.op === '-') {
-            if (f.left - f.right !== f.answer) fail(f, `${f.left} − ${f.right} is not ${f.answer}`);
-            if (f.left > 18 || f.right > 9 || f.answer > 9) fail(f, 'subtraction must stay within 20 with single-digit parts');
-        }
-        if (f.op === '+' && f.left + f.right !== f.answer) fail(f, 'addition answer mismatch');
-        if (f.op === 'x' && f.left * f.right !== f.answer) fail(f, 'multiplication answer mismatch');
+        const expected = OPS[symbol](f.left, f.right);
+        if (f.answer !== expected) fail(f, `answer ${f.answer}, but ${f.left} ${symbol} ${f.right} is ${expected}`);
+        if (f.key !== `${f.op}:${f.a}:${f.b}`) fail(f, 'key does not match the fact');
+        const singleDigits = f.op === 'x' || f.op === '+' ? [f.left, f.right] : [f.right, f.answer];
+        if (singleDigits.some(n => !Number.isInteger(n) || n < 0 || n > 9)) fail(f, 'should be built from single digits');
         if (f.text !== `${f.left} ${symbol} ${f.right}`) fail(f, `text "${f.text}" doesn't match the fact`);
         if (typeof f.tip !== 'string' || f.tip.length < 10) fail(f, 'missing strategy tip');
         findFalseStatements(f.tip).forEach(p => fail(f, `tip states something false: ${p}`));
@@ -592,7 +589,7 @@ function checkFacts() {
             if (round[i].key === round[i - 1].key) fail(null, `${label}: ${round[i].key} twice in a row`);
         }
     };
-    for (const op of ['+', '-', 'x', 'mix']) {
+    for (const op of [...F.OPS, 'mix']) {
         for (let trial = 0; trial < 20; trial++) {
             const round = F.buildRound({ op, stats: {}, today });
             if (round.length !== F.ROUND_SIZE) fail(null, `${op} round has ${round.length} facts, expected ${F.ROUND_SIZE}`);
@@ -600,26 +597,54 @@ function checkFacts() {
             noAdjacentRepeats(round, `${op} round`);
             if (op !== 'mix' && round.some(f => f.op !== op)) fail(null, `${op} round mixes in other operations`);
             if (op !== 'mix' && round.filter(F.isFocus).length < F.ROUND_SIZE) fail(null, `a fresh ${op} round should be all 6s, 7s and 8s`);
-            if (op === 'mix' && new Set(round.map(f => f.op)).size !== 3) fail(null, 'a mixed round should include all three operations');
+            if (op === 'mix' && new Set(round.map(f => f.op)).size !== 4) fail(null, 'a mixed round should include all four operations');
         }
     }
     // Facts she's learning come first
     const learningStats = {};
     F.allFacts('x').slice(0, 30).forEach(f => { learningStats[f.key] = F.applyAnswer(undefined, false, 4000, today - 1); });
     const learningRound = F.buildRound({ op: 'x', stats: learningStats, today });
-    if (learningRound.filter(f => F.levelOf(learningStats[f.key]) === F.LEARNING).length < 10) {
+    if (learningRound.filter(f => F.levelOf(learningStats[f.key]) === F.LEARNING).length < F.ROUND_SIZE * 0.4) {
         fail(null, 'rounds should be at least 40% facts she is learning');
     }
+    // New ÷ facts start with the ones whose × fact she knows
+    const knownStats = {};
+    F.allFacts('x').filter(f => f.a === 3 || f.b === 3).forEach(f => { knownStats[f.key] = F.applyAnswer(undefined, true, 1500, today - 1); });
+    const divisionRound = F.buildRound({ op: '/', stats: knownStats, today });
+    if (divisionRound.filter(f => f.a === 3 || f.b === 3).length < 18) fail(null, 'new ÷ rounds should start with ×-facts she knows');
+
+    // Round goals can always be met with the facts in the round
+    const mixedStats = {};
+    F.allFacts().forEach((f, i) => {
+        if (i % 4 === 1) mixedStats[f.key] = F.applyAnswer(undefined, false, 4000, today - 1);
+        if (i % 4 >= 2) mixedStats[f.key] = F.applyAnswer(undefined, true, 1500, today - 1);
+    });
+    const goalKinds = new Set();
+    for (let trial = 0; trial < 400; trial++) {
+        const stats = trial % 2 ? mixedStats : {};
+        const queue = F.buildRound({ op: F.OPS[trial % 4], stats, today });
+        const goal = F.pickGoal({ queue, stats, today, ghostMs: trial % 3 ? 60000 : null });
+        goalKinds.add(goal.kind);
+        const results = queue.map(fact => ({ fact, correct: true, ms: 1500 }));
+        const mastered = queue.filter(f => F.levelOf(F.applyAnswer(stats[f.key], true, 1500, today)) === F.MASTERED);
+        const count = F.goalCount(goal, { results, mastered, bestStreak: queue.length, beatGhost: true });
+        if (!(goal.target > 0) || count < goal.target) fail(null, `a perfect round only gets ${count}/${goal.target} on "${goal.text}"`);
+        if (F.goalCount(goal, { results: [], mastered: [], bestStreak: 0 }) !== 0) fail(null, `"${goal.text}" should start at 0`);
+    }
+    if (goalKinds.size !== 5) fail(null, `expected all 5 kinds of round goal, saw ${[...goalKinds].join(', ')}`);
+
     // One-number practice only uses that number
-    for (const op of ['+', '-', 'x']) {
+    for (const op of F.OPS) {
         const round = F.buildRound({ op, stats: {}, today, family: 7 });
         if (round.length !== F.ROUND_SIZE || round.some(f => f.a !== 7 && f.b !== 7)) fail(null, `${op} practice-7 round includes facts without 7`);
         noAdjacentRepeats(round, `${op} practice-7 round`);
     }
     // Sprint and boss picks are valid facts
     for (let i = 0; i < 50; i++) {
-        const f = F.pickSprintFact({ op: ['+', '-', 'x', 'mix'][i % 4], stats: learningStats });
+        const f = F.pickSprintFact({ op: [...F.OPS, 'mix'][i % 5], stats: learningStats });
         if (!f || !F.byKey(f.key)) fail(null, 'sprint picked an unknown fact');
+        const shield = F.pickSprintFact({ op: ['x', '/'], stats: learningStats });
+        if (!shield || !['x', '/'].includes(shield.op)) fail(null, 'boss shields should only use × and ÷ facts');
     }
     const deck = F.bossDeck({ stats: learningStats });
     if (deck.length !== 30 || deck.some(f => !F.byKey(f.key))) fail(null, 'fact boss deck should be 30 valid facts');

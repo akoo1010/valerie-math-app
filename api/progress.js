@@ -57,6 +57,7 @@ function normalizeSkillProgress(value) {
         return {
             streak: 0,
             mastered: false,
+            firstMasteredAt: null,
             totalCorrect: 0,
             totalWrong: 0,
             difficulty: 1,
@@ -94,13 +95,16 @@ function normalizeSkillProgress(value) {
         });
     }
 
+    const lastAttempt = toTimestampOrNull(value.lastAttempt);
+    const mastered = value.mastered === true;
     return {
         streak: toNonNegativeInteger(value.streak),
-        mastered: value.mastered === true,
+        mastered,
+        firstMasteredAt: toTimestampOrNull(value.firstMasteredAt) ?? (mastered ? lastAttempt ?? 0 : null),
         totalCorrect: toNonNegativeInteger(value.totalCorrect),
         totalWrong: toNonNegativeInteger(value.totalWrong),
         difficulty: clampInteger(value.difficulty, 1, 3),
-        lastAttempt: toTimestampOrNull(value.lastAttempt),
+        lastAttempt,
         wrongAnswers,
         misconceptions,
         consecutiveCorrect: toNonNegativeInteger(value.consecutiveCorrect),
@@ -165,15 +169,17 @@ function normalizeBosses(value) {
     return bosses;
 }
 
-const FACT_KEY = /^[+\-x]:[0-9]:[0-9]$/;
-const FACT_MODES = ['+', '-', 'x', 'mix'];
+const FACT_KEY = /^(?:[+\-x]:\d:\d|\/:\d:[1-9])$/; // no dividing by 0
+const FACT_MODES = ['+', '-', 'x', '/', 'mix'];
 const isIsoDate = s => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s);
 
 function normalizeFacts(value) {
     const facts = {
         stats: {},
-        daily: { date: null, ms: 0, rounds: {}, celebrated: false },
+        everMastered: [],
+        daily: { date: null, ms: 0, rounds: {}, goalsPaid: 0, celebrated: false, nudged: false },
         goalDays: [],
+        roundTimes: {},
         sprintBest: {},
         boss: { wins: 0, attempts: 0, bestMs: null }
     };
@@ -190,6 +196,8 @@ function normalizeFacts(value) {
         facts.daily.date = isIsoDate(value.daily.date) ? value.daily.date : null;
         facts.daily.ms = toNonNegativeInteger(value.daily.ms);
         facts.daily.celebrated = value.daily.celebrated === true;
+        facts.daily.nudged = value.daily.nudged === true;
+        facts.daily.goalsPaid = toNonNegativeInteger(value.daily.goalsPaid);
         if (isPlainObject(value.daily.rounds)) {
             FACT_MODES.forEach(m => {
                 const n = toNonNegativeInteger(value.daily.rounds[m]);
@@ -198,6 +206,15 @@ function normalizeFacts(value) {
         }
     }
     facts.goalDays = Array.isArray(value.goalDays) ? [...new Set(value.goalDays.filter(isIsoDate))].slice(-60) : [];
+    facts.everMastered = Array.isArray(value.everMastered)
+        ? [...new Set(value.everMastered.filter(key => typeof key === 'string' && FACT_KEY.test(key)))] : [];
+    if (isPlainObject(value.roundTimes)) {
+        FACT_MODES.forEach(m => {
+            const times = Array.isArray(value.roundTimes[m])
+                ? value.roundTimes[m].map(n => toNonNegativeInteger(n)).filter(n => n > 0).slice(-5) : [];
+            if (times.length) facts.roundTimes[m] = times;
+        });
+    }
     if (isPlainObject(value.sprintBest)) {
         FACT_MODES.forEach(m => {
             const n = toNonNegativeInteger(value.sprintBest[m]);
@@ -213,6 +230,52 @@ function normalizeFacts(value) {
         };
     }
     return facts;
+}
+
+function normalizeSettings(value) {
+    const factMinutes = isPlainObject(value) && [3, 5, 10, 15].includes(value.factMinutes) ? value.factMinutes : 5;
+    return { factMinutes };
+}
+
+const cleanText = (value, max) => (typeof value === 'string' ? [...value.trim()].slice(0, max).join('') : '');
+
+function normalizeRewards(value) {
+    if (!isPlainObject(value)) return null;
+    const seen = new Set();
+    const items = (Array.isArray(value.items) ? value.items : [])
+        .filter(isPlainObject)
+        .map(item => ({
+            id: cleanText(item.id, 24),
+            emoji: cleanText(item.emoji, 8) || '🎁',
+            name: cleanText(item.name, 60),
+            cost: clampInteger(item.cost, 1, 9999)
+        }))
+        .filter(item => /^[a-z0-9-]+$/.test(item.id) && item.name.length > 0 && !seen.has(item.id) && seen.add(item.id))
+        .slice(0, 20);
+    const claims = (Array.isArray(value.claims) ? value.claims : [])
+        .filter(isPlainObject)
+        .map(claim => ({
+            emoji: cleanText(claim.emoji, 8) || '🎁',
+            name: cleanText(claim.name, 60),
+            cost: clampInteger(claim.cost, 1, 9999),
+            at: toNonNegativeInteger(claim.at)
+        }))
+        .filter(claim => claim.name.length > 0)
+        .slice(0, 50);
+    const days = {};
+    if (isPlainObject(value.days)) {
+        Object.keys(value.days).filter(isIsoDate).sort().slice(-14)
+            .forEach(day => { days[day] = toNonNegativeInteger(value.days[day]); });
+    }
+    const balance = toNonNegativeInteger(value.balance);
+    return {
+        balance,
+        lifetime: Math.max(balance, toNonNegativeInteger(value.lifetime)),
+        days,
+        items,
+        goalId: items.some(item => item.id === value.goalId) ? value.goalId : null,
+        claims
+    };
 }
 
 function normalizeSession(value) {
@@ -287,7 +350,9 @@ function normalizeProgressPayload(value) {
         storySeen: Array.isArray(value.storySeen)
             ? [...new Set(value.storySeen.filter(key => typeof key === 'string' && key.length > 0 && key.length < 64))].slice(0, 100)
             : [],
-        facts: normalizeFacts(value.facts)
+        facts: normalizeFacts(value.facts),
+        settings: normalizeSettings(value.settings),
+        rewards: normalizeRewards(value.rewards)
     };
 }
 

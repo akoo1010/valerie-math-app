@@ -4,7 +4,8 @@
 
 const Adaptive = (() => {
     const STORAGE_KEY = 'valerie_math_progress';
-    const MASTERY_STREAK = 3; // correct in a row to master
+    const MASTERY_STREAK = 3; // first-try correct in a row to master
+    const UNLOCK_SHARE = 0.6; // share of a unit's skills to master (or beat its boss) to open the next unit
     const DIFFICULTY_UP_THRESHOLD = 3; // correct in a row → harder
     const DIFFICULTY_DOWN_THRESHOLD = 2; // wrong in a row → easier
 
@@ -47,6 +48,7 @@ const Adaptive = (() => {
         return {
             streak: 0,
             mastered: false,
+            firstMasteredAt: null, // set once and kept: a later miss clears `mastered`, never this
             totalCorrect: 0,
             totalWrong: 0,
             difficulty: 1, // 1 = easy, 2 = medium, 3 = hard
@@ -55,6 +57,68 @@ const Adaptive = (() => {
             misconceptions: {}, // { 'label': count }
             consecutiveCorrect: 0, // resets when difficulty bumps up
             consecutiveWrong: 0    // resets when difficulty bumps down
+        };
+    }
+
+    const FACT_MINUTE_CHOICES = [3, 5, 10, 15];
+
+    /** Choices a grown-up makes on the "For grown-ups" page. @returns {ParentSettings} */
+    function createDefaultSettings() {
+        return { factMinutes: 5 };
+    }
+
+    /** @returns {ParentSettings} */
+    function normalizeSettings(value) {
+        const settings = createDefaultSettings();
+        if (isPlainObject(value) && FACT_MINUTE_CHOICES.includes(value.factMinutes)) settings.factMinutes = value.factMinutes;
+        return settings;
+    }
+
+    const MAX_REWARDS = 20;
+    // Counts whole characters, so an emoji is never cut in half
+    const cleanText = (value, max) => (typeof value === 'string' ? [...value.trim()].slice(0, max).join('') : '');
+
+    /**
+     * Star jar and reward list. Null means "never set up", so js/rewards.js can
+     * start the jar from the stars she already earned and add the starter rewards.
+     * @returns {RewardsState|null}
+     */
+    function normalizeRewards(value) {
+        if (!isPlainObject(value)) return null;
+        const seen = new Set();
+        const items = (Array.isArray(value.items) ? value.items : [])
+            .filter(isPlainObject)
+            .map(item => ({
+                id: cleanText(item.id, 24),
+                emoji: cleanText(item.emoji, 8) || '🎁',
+                name: cleanText(item.name, 60),
+                cost: clampInteger(item.cost, 1, 9999)
+            }))
+            .filter(item => /^[a-z0-9-]+$/.test(item.id) && item.name.length > 0 && !seen.has(item.id) && seen.add(item.id))
+            .slice(0, MAX_REWARDS);
+        const claims = (Array.isArray(value.claims) ? value.claims : [])
+            .filter(isPlainObject)
+            .map(claim => ({
+                emoji: cleanText(claim.emoji, 8) || '🎁',
+                name: cleanText(claim.name, 60),
+                cost: clampInteger(claim.cost, 1, 9999),
+                at: toNonNegativeInteger(claim.at)
+            }))
+            .filter(claim => claim.name.length > 0)
+            .slice(0, 50);
+        const days = {};
+        if (isPlainObject(value.days)) {
+            Object.keys(value.days).filter(isIsoDate).sort().slice(-14)
+                .forEach(day => { days[day] = toNonNegativeInteger(value.days[day]); });
+        }
+        const balance = toNonNegativeInteger(value.balance);
+        return {
+            balance,
+            lifetime: Math.max(balance, toNonNegativeInteger(value.lifetime)),
+            days,
+            items,
+            goalId: items.some(item => item.id === value.goalId) ? value.goalId : null,
+            claims
         };
     }
 
@@ -69,8 +133,10 @@ const Adaptive = (() => {
     function createDefaultFacts() {
         return {
             stats: {},           // { 'x:7:8': [fastHits, fastDays, lastFastDay, lastSeenDay, attempts, correct, lastMs] }
-            daily: { date: null, ms: 0, rounds: {}, celebrated: false },
-            goalDays: [],        // dates the 10-minute goal was reached (drives the streak)
+            everMastered: [],    // keys of facts mastered at least once (each earns its star only once)
+            daily: { date: null, ms: 0, rounds: {}, goalsPaid: 0, celebrated: false, nudged: false },
+            goalDays: [],        // dates the daily goal was reached (drives the streak)
+            roundTimes: {},      // { 'x': [61000, …] } last few round times per mode; the best one is the ghost
             sprintBest: {},      // { '+': 23, 'x': 18, mix: 20 }
             boss: { wins: 0, attempts: 0, bestMs: null }
         };
@@ -82,14 +148,16 @@ const Adaptive = (() => {
             units: {},
             skills: {},
             weaknessQueue: [],
-            totalStars: 0,
+            totalStars: 0, // stars from before the star jar; the jar starts from this
             unlockedUnits: [...DEFAULT_UNLOCKED],
             updatedAt: 0, // ms timestamp of the last save; used to resolve device/offline conflicts
             daily: freshDaily(),
             session: freshSession(),
             bosses: {},   // { unitId: BossProgress }
             storySeen: [], // story scenes already shown, e.g. 'prologue-3rd'
-            facts: createDefaultFacts()
+            facts: createDefaultFacts(),
+            settings: createDefaultSettings(),
+            rewards: null  // star jar + reward list; created on first use by js/rewards.js
         };
     }
 
@@ -184,13 +252,17 @@ const Adaptive = (() => {
             });
         }
 
+        const lastAttempt = toTimestampOrNull(value.lastAttempt);
+        const mastered = value.mastered === true;
         return {
             streak: toNonNegativeInteger(value.streak),
-            mastered: value.mastered === true,
+            mastered,
+            // Saves from before this field existed: mastered now means mastered at some point
+            firstMasteredAt: toTimestampOrNull(value.firstMasteredAt) ?? (mastered ? lastAttempt ?? 0 : null),
             totalCorrect: toNonNegativeInteger(value.totalCorrect),
             totalWrong: toNonNegativeInteger(value.totalWrong),
             difficulty: clampInteger(value.difficulty, 1, 3),
-            lastAttempt: toTimestampOrNull(value.lastAttempt),
+            lastAttempt,
             wrongAnswers,
             misconceptions,
             consecutiveCorrect: toNonNegativeInteger(value.consecutiveCorrect),
@@ -234,8 +306,8 @@ const Adaptive = (() => {
         };
     }
 
-    const FACT_KEY = /^[+\-x]:[0-9]:[0-9]$/;
-    const FACT_MODES = ['+', '-', 'x', 'mix'];
+    const FACT_KEY = /^(?:[+\-x]:\d:\d|\/:\d:[1-9])$/; // no dividing by 0
+    const FACT_MODES = ['+', '-', 'x', '/', 'mix'];
     const isIsoDate = s => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s);
 
     /** @returns {FactsState} */
@@ -254,6 +326,8 @@ const Adaptive = (() => {
             facts.daily.date = isIsoDate(value.daily.date) ? value.daily.date : null;
             facts.daily.ms = toNonNegativeInteger(value.daily.ms);
             facts.daily.celebrated = value.daily.celebrated === true;
+            facts.daily.nudged = value.daily.nudged === true;
+            facts.daily.goalsPaid = toNonNegativeInteger(value.daily.goalsPaid);
             if (isPlainObject(value.daily.rounds)) {
                 FACT_MODES.forEach(m => {
                     const n = toNonNegativeInteger(value.daily.rounds[m]);
@@ -262,6 +336,15 @@ const Adaptive = (() => {
             }
         }
         facts.goalDays = Array.isArray(value.goalDays) ? [...new Set(value.goalDays.filter(isIsoDate))].slice(-60) : [];
+        facts.everMastered = Array.isArray(value.everMastered)
+            ? [...new Set(value.everMastered.filter(key => typeof key === 'string' && FACT_KEY.test(key)))] : [];
+        if (isPlainObject(value.roundTimes)) {
+            FACT_MODES.forEach(m => {
+                const times = Array.isArray(value.roundTimes[m])
+                    ? value.roundTimes[m].map(n => toNonNegativeInteger(n)).filter(n => n > 0).slice(-5) : [];
+                if (times.length) facts.roundTimes[m] = times;
+            });
+        }
         if (isPlainObject(value.sprintBest)) {
             FACT_MODES.forEach(m => {
                 const n = toNonNegativeInteger(value.sprintBest[m]);
@@ -357,6 +440,8 @@ const Adaptive = (() => {
         }
         normalized.storySeen = normalizeStringArray(value.storySeen);
         normalized.facts = normalizeFacts(value.facts);
+        normalized.settings = normalizeSettings(value.settings);
+        normalized.rewards = normalizeRewards(value.rewards);
 
         return normalized;
     }
@@ -495,6 +580,14 @@ const Adaptive = (() => {
         return state.units[unitId];
     }
 
+    /** @type {Object.<string, string[]>} */
+    const _unitSkillIds = {};
+
+    /** @param {MathUnit} unit */
+    function unitSkillIds(unit) {
+        return _unitSkillIds[unit.id] || (_unitSkillIds[unit.id] = unit.getExercises().map(ex => ex.skillId));
+    }
+
     // --- Misconception Detection ---
     /**
      * @param {AnswerValue} userAnswer
@@ -562,7 +655,7 @@ const Adaptive = (() => {
     function rolloverFacts() {
         const today = todayStr();
         if (state.facts.daily.date !== today) {
-            state.facts.daily = { date: today, ms: 0, rounds: {}, celebrated: false };
+            state.facts.daily = { date: today, ms: 0, rounds: {}, goalsPaid: 0, celebrated: false, nudged: false };
         }
     }
 
@@ -604,25 +697,38 @@ const Adaptive = (() => {
          * @param {string} skillId
          * @param {string} unitId
          * @param {boolean} [isFirstAttempt] false when she got it right on a retry
+         * @returns {{streak: number, mastered: boolean, difficulty: number, newlyMastered: boolean}}
+         *   newlyMastered is true only the first time ever, so its star bonus pays once
          */
         recordCorrect(skillId, unitId, isFirstAttempt = true) {
             const skill = getSkill(skillId);
+            skill.lastAttempt = Date.now();
+
+            // Fixing an answer on a retry is good learning, but it says little about
+            // whether she knows the skill (on multiple choice it can be a guess). The
+            // first try already recorded the miss, so a retry changes nothing here.
+            if (!isFirstAttempt) {
+                save();
+                return { streak: skill.streak, mastered: skill.mastered, difficulty: skill.difficulty, newlyMastered: false };
+            }
+
             skill.streak++;
             skill.consecutiveCorrect++;
             skill.consecutiveWrong = 0;
             skill.totalCorrect++;
-            skill.lastAttempt = Date.now();
             recordSessionResult(true);
 
             // Fade any logged misconception so scaffolding lifts as she recovers.
-            // Only on a first-try correct: a retry-correct on the same question
-            // would otherwise erase the misconception that question just logged,
-            // so the visual scaffold (2+ misconceptions) could never engage.
-            if (isFirstAttempt) decayTopMisconception(skill);
+            decayTopMisconception(skill);
 
             // Check mastery
+            let newlyMastered = false;
             if (skill.streak >= MASTERY_STREAK) {
                 skill.mastered = true;
+                if (skill.firstMasteredAt === null) {
+                    skill.firstMasteredAt = Date.now();
+                    newlyMastered = true;
+                }
             }
 
             // Difficulty scaling up — only when threshold met, then reset the consecutive counter
@@ -640,7 +746,8 @@ const Adaptive = (() => {
             return {
                 streak: skill.streak,
                 mastered: skill.mastered,
-                difficulty: skill.difficulty
+                difficulty: skill.difficulty,
+                newlyMastered
             };
         },
 
@@ -737,24 +844,18 @@ const Adaptive = (() => {
             return getSkill(skillId).difficulty;
         },
 
-        // Record exercise completion and stars
-        completeExercise(unitId, exerciseIndex, starsEarned) {
-            const unit = getUnit(unitId);
-            if (!unit.completed.includes(exerciseIndex)) {
-                unit.completed.push(exerciseIndex);
-            }
-            const prevStars = unit.stars[exerciseIndex] || 0;
-            unit.stars[exerciseIndex] = Math.max(prevStars, starsEarned);
-
-            // Recalculate total stars
-            state.totalStars = 0;
-            for (const uid in state.units) {
-                for (const eidx in state.units[uid].stars) {
-                    state.totalStars += state.units[uid].stars[eidx];
-                }
-            }
-
+        /** Count a finished round of a unit (the first one wakes its boss). */
+        recordRound(unitId) {
+            const { completed } = getUnit(unitId);
+            let next = completed.length;
+            while (completed.includes(next)) next++;
+            if (completed.length < 99) completed.push(next);
             save();
+        },
+
+        /** Rounds of this unit she has finished. */
+        getRoundsPlayed(unitId) {
+            return state.units[unitId] ? state.units[unitId].completed.length : 0;
         },
 
         // Check if a unit is unlocked
@@ -763,41 +864,50 @@ const Adaptive = (() => {
         },
 
         /**
-         * Unlock the next unit(s) based on progress.
+         * Open the next unit once she has shown she knows this one: its boss is
+         * beaten, or enough of its skills are mastered. Finishing rounds alone
+         * doesn't count, and a unit that is already open never locks again.
          *
-         * @param {MathUnit[]} allUnits
+         * @param {MathUnit[]} allUnits in map order
+         * @returns {MathUnit[]} units opened by this call
          */
         checkUnlocks(allUnits) {
-            // Unlock next unit when previous has >= 50% exercises completed
-            for (let i = 0; i < allUnits.length; i++) {
-                const uid = allUnits[i].id;
-                if (state.unlockedUnits.includes(uid)) {
-                    const unit = getUnit(uid);
-                    const total = allUnits[i].exerciseCount || 7;
-                    if (unit.completed.length >= Math.ceil(total * 0.5)) {
-                        // Unlock next unit
-                        if (i + 1 < allUnits.length && !state.unlockedUnits.includes(allUnits[i + 1].id)) {
-                            state.unlockedUnits.push(allUnits[i + 1].id);
-                            save();
-                        }
-                    }
+            const opened = [];
+            for (let i = 0; i < allUnits.length - 1; i++) {
+                const unit = allUnits[i], next = allUnits[i + 1];
+                if (!state.unlockedUnits.includes(unit.id) || state.unlockedUnits.includes(next.id)) continue;
+                const progress = this.getUnitMastery(unit);
+                if (progress.mastered >= progress.needed || this.getBoss(unit.id).wins > 0) {
+                    state.unlockedUnits.push(next.id);
+                    opened.push(next);
                 }
             }
+            if (opened.length) save();
+            return opened;
         },
 
-        // Get unit progress. Clamped so stale saves (e.g. a unit that shrank)
-        // can't report more than 100% or more stars than the unit allows.
-        getUnitProgress(unitId, totalExercises) {
-            const unit = getUnit(unitId);
-            const completed = Math.min(unit.completed.length, totalExercises);
-            const maxStars = totalExercises * 3;
-            const stars = Object.values(unit.stars).reduce((a, b) => a + b, 0);
+        /**
+         * How much of a unit she knows. A skill she mastered once keeps counting
+         * after a later miss, but shows as 'refresh' until she masters it again.
+         *
+         * @param {MathUnit} unit
+         * @returns {{mastered: number, total: number, needed: number, percent: number, complete: boolean, skills: {id: string, streak: number, status: 'mastered'|'refresh'|'learning'}[]}}
+         */
+        getUnitMastery(unit) {
+            const skills = unitSkillIds(unit).map(id => {
+                const skill = state.skills[id];
+                const status = skill && skill.mastered ? 'mastered'
+                    : skill && skill.firstMasteredAt !== null ? 'refresh' : 'learning';
+                return { id, streak: skill ? Math.min(skill.streak, MASTERY_STREAK) : 0, status };
+            });
+            const mastered = skills.filter(s => s.status !== 'learning').length;
             return {
-                completed,
-                total: totalExercises,
-                percent: Math.round((completed / totalExercises) * 100),
-                stars: Math.min(stars, maxStars),
-                maxStars
+                mastered,
+                total: skills.length,
+                needed: Math.ceil(skills.length * UNLOCK_SHARE),
+                percent: Math.round((mastered / skills.length) * 100),
+                complete: skills.every(s => s.status === 'mastered'),
+                skills
             };
         },
 
@@ -806,9 +916,38 @@ const Adaptive = (() => {
             return [...state.weaknessQueue];
         },
 
-        // Get total stars
-        getTotalStars() {
-            return state.totalStars;
+        // --- Settings and rewards (js/rewards.js owns the rules) ---
+
+        /** @returns {ParentSettings} */
+        getSettings() { return { ...state.settings }; },
+
+        /** @param {Partial<ParentSettings>} patch invalid values fall back to the default */
+        updateSettings(patch) {
+            state.settings = normalizeSettings({ ...state.settings, ...patch });
+            save();
+        },
+
+        /**
+         * Live star jar and reward list. The first call on a save without one starts
+         * the jar from the stars she earned before it existed, so nothing is lost.
+         *
+         * @param {RewardItem[]} starterItems
+         * @returns {RewardsState}
+         */
+        getRewardsState(starterItems) {
+            if (!state.rewards) {
+                state.rewards = normalizeRewards({
+                    balance: state.totalStars, lifetime: state.totalStars, items: starterItems, goalId: null, claims: []
+                });
+                save();
+            }
+            return state.rewards;
+        },
+
+        /** Persist changes made to the object from getRewardsState (cleaned the same way a load would). */
+        commitRewards() {
+            state.rewards = normalizeRewards(state.rewards);
+            save();
         },
 
         // --- Daily goal API ---
@@ -976,7 +1115,10 @@ const Adaptive = (() => {
                 unlockedUnits: [...state.unlockedUnits],
                 bosses: JSON.parse(JSON.stringify(state.bosses)),
                 storySeen: [...state.storySeen],
-                facts: JSON.parse(JSON.stringify(state.facts))
+                facts: JSON.parse(JSON.stringify(state.facts)),
+                settings: { ...state.settings },
+                // Left out until the jar exists, so restoring starts it from totalStars
+                ...(state.rewards ? { rewards: JSON.parse(JSON.stringify(state.rewards)) } : {})
             };
             return {
                 format: 'valerie-math-progress',
@@ -1070,16 +1212,6 @@ const Adaptive = (() => {
             return unitIds.filter(id => (state.bosses[id]?.wins || 0) > 0).length;
         },
 
-        /** @param {string} unitId */
-        unlockUnit(unitId) {
-            if (!state.unlockedUnits.includes(unitId)) {
-                state.unlockedUnits.push(unitId);
-                save();
-                return true;
-            }
-            return false;
-        },
-
         /** @param {string} key */
         hasSeenStory(key) {
             return state.storySeen.includes(key);
@@ -1101,9 +1233,12 @@ const Adaptive = (() => {
             return state.facts;
         },
 
-        /** Persist Fact Dash changes and count today as a practice day. */
-        commitFacts() {
-            notePracticeDay();
+        /**
+         * Persist Fact Dash changes and count today as a practice day.
+         * @param {{practiced?: boolean}} [opts] practiced: false for bookkeeping that isn't practice
+         */
+        commitFacts({ practiced = true } = {}) {
+            if (practiced) notePracticeDay();
             save();
         },
 

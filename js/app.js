@@ -50,8 +50,10 @@ const App = (() => {
             getAllUnits: () => ALL_UNITS,
             showMap: () => App.showMap(),
             repeatLastPractice: () => App.repeatLastPractice(),
-            resultsExtras: bossCallToAction
+            resultsExtras: bossCallToAction,
+            unitProgress: unlockLine
         });
+        Rewards.init();
 
         // Bring the splash to life immediately — before any network wait — so a
         // slow or dead connection degrades gracefully instead of freezing on a
@@ -78,7 +80,9 @@ const App = (() => {
 
     function updateStars() {
         const el = document.getElementById('total-stars');
-        if (el) el.textContent = `⭐ ${Adaptive.getTotalStars()}`;
+        if (el) el.textContent = `⭐ ${Rewards.balance()}`;
+        const goal = document.getElementById('goal-slot');
+        if (goal) goal.innerHTML = Rewards.goalBarHTML();
     }
 
     function updateMuteIcon() {
@@ -93,11 +97,12 @@ const App = (() => {
     // Map header: today's Fact Dash minutes
     function updateFactBadge() {
         const el = document.getElementById('fact-badge');
-        if (!el || typeof Facts === 'undefined') return;
+        if (!el) return;
         const done = Facts.goalReachedToday();
-        el.textContent = done ? '⚡ Facts ✓' : `⚡ ${Facts.minutesToday()}/10 min`;
+        const goal = Facts.goalMinutes();
+        el.textContent = done ? '⚡ Facts ✓' : `⚡ ${Facts.minutesToday()}/${goal} min`;
         el.classList.toggle('done', done);
-        el.title = done ? "Today's 10 minutes of facts are done!" : "Fact Dash: today's 10 minutes of single-digit facts";
+        el.title = done ? `Today's ${goal} minutes of facts are done!` : `Fact Dash: today's ${goal} minutes of single-digit facts`;
     }
 
     function updateDaily() {
@@ -186,19 +191,21 @@ const App = (() => {
         }
         const guideEl = document.getElementById('guide-bubble');
         if (guideEl) {
-            // Until today's 10 minutes of facts are done, the guide sends her to Fact Dash first
-            const factsFirst = typeof Facts !== 'undefined' && !Facts.goalReachedToday();
+            // One reminder a day about Fact Dash, then the guide is back on the story
+            const factsFirst = Facts.takeNudge();
             guideEl.innerHTML = `
                 <span class="guide-emoji" aria-hidden="true">${world.guide.emoji}</span>
-                <span class="guide-text"><b>${escHtml(world.guide.name)}:</b> ${Story.guideLine(currentGrade, units)}</span>
+                <span class="guide-text"><b>${escHtml(world.guide.name)}:</b> ${factsFirst ? Story.factsReminder() : Story.guideLine(currentGrade, units)}</span>
                 <span class="guide-more">${factsFirst ? "⚡ Let's go" : '📖 Story'}</span>`;
             guideEl.onclick = factsFirst ? () => { AudioManager.click(); FactDash.open('map'); } : () => App.showStoryLog();
             guideEl.setAttribute('aria-label', factsFirst ? 'Your guide — open Fact Dash' : 'Your guide — open the story');
         }
 
-        units.forEach(unit => {
+        units.forEach((unit, i) => {
             const unlocked = Adaptive.isUnitUnlocked(unit.id);
-            const progress = Adaptive.getUnitProgress(unit.id, unit.exerciseCount);
+            const progress = Adaptive.getUnitMastery(unit);
+            const previous = units[i - 1];
+            const upNext = !unlocked && previous && Adaptive.isUnitUnlocked(previous.id);
 
             const card = document.createElement('button');
             card.type = 'button';
@@ -214,8 +221,9 @@ const App = (() => {
                     </div>
                     <span class="unit-progress-text">${progress.percent}%</span>
                 </div>
-                <div class="unit-card-stars">⭐ ${progress.stars} / ${progress.maxStars}</div>
+                <div class="unit-card-stars">${progress.complete ? '👑' : '🏅'} ${progress.mastered} of ${progress.total} skills mastered</div>
                 ${unlocked ? bossChip(unit) : ''}
+                ${upNext ? `<div class="unit-card-boss sleeping">🔑 ${howToOpen(previous)}</div>` : ''}
                 ${!unlocked ? '<div class="unit-card-lock">🔒</div>' : ''}
             `;
 
@@ -228,6 +236,27 @@ const App = (() => {
 
             grid.appendChild(card);
         });
+    }
+
+    /** What it takes to open the unit after `unit`, counting what she has already mastered. */
+    function howToOpen(unit) {
+        const { mastered, needed } = Adaptive.getUnitMastery(unit);
+        const left = needed - mastered;
+        const boss = Story.boss(unit.id);
+        const skills = `Master ${left}${mastered > 0 ? ' more' : ''} skill${left === 1 ? '' : 's'}`;
+        return `${skills} in ${escHtml(unit.title)}${boss ? ` or beat ${boss.emoji} ${escHtml(boss.name)}` : ''}`;
+    }
+
+    /**
+     * One line on where she stands in a unit and what opens the next one.
+     * @param {MathUnit} unit
+     */
+    function unlockLine(unit) {
+        const { mastered, total, complete } = Adaptive.getUnitMastery(unit);
+        const next = ALL_UNITS[ALL_UNITS.indexOf(unit) + 1];
+        const locked = next && !Adaptive.isUnitUnlocked(next.id);
+        return `<p class="unlock-line">${complete ? '👑' : '🏅'} <b>${mastered} of ${total}</b> skills mastered${locked
+            ? `. 🔑 ${howToOpen(unit)} to open <b>${escHtml(next.title)}</b>!` : ''}</p>`;
     }
 
     /** @param {MathUnit} unit */
@@ -264,29 +293,31 @@ const App = (() => {
     /** @param {MathUnit} unit */
     function showUnitIntro(unit) {
         const content = document.getElementById('unit-intro-content');
-        const progress = Adaptive.getUnitProgress(unit.id, unit.exerciseCount);
+        const { skills } = Adaptive.getUnitMastery(unit);
+        const started = Adaptive.getRoundsPlayed(unit.id) > 0;
 
         // Apply theme to screen
         const screen = document.getElementById('screen-unit-intro');
         screen.className = `screen active theme-bg-${unit.theme}`;
 
-        const roundsToUnlock = Math.ceil(unit.exerciseCount * 0.5);
         content.innerHTML = `
             <div class="unit-intro-icon">${unit.icon}</div>
             <h2 class="unit-intro-title">${unit.title}</h2>
             <p class="unit-intro-desc">${unit.description}</p>
-            <p class="unit-intro-rounds-label">Each round takes you through all ${unit.exerciseCount} skills. Complete ${roundsToUnlock} rounds to unlock the next unit!</p>
+            ${unlockLine(unit)}
+            <p class="unit-intro-rounds-label">Get a skill right on the first try 3 times in a row to master it. That's +${Rewards.STARS.skillMastered} ⭐!</p>
             <div class="unit-intro-exercises stagger-in">
-                ${Array.from({length: unit.exerciseCount}, (_, i) => `
-                    <div class="exercise-list-item ${progress.completed > i ? 'completed' : ''}">
-                        <div class="exercise-list-num">${progress.completed > i ? '✓' : i + 1}</div>
-                        <span class="exercise-list-name">Round ${i + 1}</span>
+                ${skills.map((skill, i) => `
+                    <div class="exercise-list-item ${skill.status === 'mastered' ? 'completed' : ''}">
+                        <div class="exercise-list-num">${skill.status === 'mastered' ? '✓' : i + 1}</div>
+                        <span class="exercise-list-name">${escHtml(SkillNames[skill.id])}${skill.status === 'refresh' ? ' <small>needs a refresh</small>' : ''}</span>
+                        ${skill.status === 'mastered' ? '' : `<span class="skill-pips" role="img" aria-label="${skill.streak} of 3 in a row">${[0, 1, 2].map(n => `<i${n < skill.streak ? ' class="on"' : ''}></i>`).join('')}</span>`}
                     </div>
                 `).join('')}
             </div>
             <button class="btn btn-start" onclick="App.startUnit('${unit.id}')">
-                <span class="btn-icon">${progress.percent > 0 ? '🔄' : '🚀'}</span>
-                ${progress.percent > 0 ? 'Continue' : 'Start'}
+                <span class="btn-icon">${started ? '🔄' : '🚀'}</span>
+                ${started ? 'Continue' : 'Start'}
             </button>
             ${bossPanel(unit)}
         `;
@@ -362,8 +393,10 @@ const App = (() => {
         return MISCONCEPTION_LABELS[label] || String(label).replace(/[-_]/g, ' ');
     }
 
-    function humanizeSkill(skillId) {
-        return String(skillId).replace(/[-_]/g, ' ');
+    function skillName(skillId) {
+        if (SkillNames[skillId]) return SkillNames[skillId];
+        const table = /^mult-tables-(\d+)$/.exec(skillId);
+        return table ? `×${table[1]} table` : 'Mixed tables';
     }
 
     /** @param {SkillProgress} skill */
@@ -419,7 +452,7 @@ const App = (() => {
                     <div class="gr-skill">
                         <div class="gr-skill-head">
                             <span class="gr-skill-icon" aria-hidden="true">${icon}</span>
-                            <span class="gr-skill-name">${escHtml(humanizeSkill(id))}</span>
+                            <span class="gr-skill-name">${escHtml(skillName(id))}</span>
                             <span class="gr-skill-stats"><span class="gr-ok">✓ ${skill.totalCorrect}</span><span class="gr-no">✗ ${skill.totalWrong}</span></span>
                         </div>
                         <div class="gr-skill-meta">${escHtml(unitTitle)}</div>
@@ -439,10 +472,10 @@ const App = (() => {
                 if (!byUnit[key]) byUnit[key] = { icon: u ? u.icon : '✔️', title: u ? u.title : 'Times tables', count: 0 };
                 byUnit[key].count++;
             });
-            html += `<p class="gr-solid-count">Valerie has mastered <b>${mastered.length}</b> skill${mastered.length === 1 ? '' : 's'} (3 correct in a row).</p>`;
+            html += `<p class="gr-solid-count">Valerie has mastered <b>${mastered.length}</b> skill${mastered.length === 1 ? '' : 's'} (right on the first try 3 times in a row).</p>`;
             html += `<div class="gr-chips">${Object.values(byUnit).map(g => `<span class="gr-chip">${g.icon} ${escHtml(g.title)} <b>×${g.count}</b></span>`).join('')}</div>`;
         } else {
-            html += `<p class="gr-solid-count">No skills mastered yet — three correct in a row on a skill earns it.</p>`;
+            html += `<p class="gr-solid-count">No skills mastered yet. Getting a skill right on the first try 3 times in a row earns it.</p>`;
         }
         html += `</section>`;
 
@@ -462,8 +495,9 @@ const App = (() => {
             const c = Facts.counts(op);
             return `<span class="gr-chip">${Facts.SYMBOL[op]} ${Facts.OP_NAME[op]} <b>${c.mastered}/${c.total}</b> mastered · ${c.learning} learning</span>`;
         };
+        const goalMinutes = Facts.goalMinutes();
         html += `<section class="gr-section"><h3 class="gr-section-title">⚡ Fact fluency (Fact Dash)</h3>
-            <p class="gr-solid-count">Today: <b>${Facts.goalReachedToday() ? `✅ ${Facts.minutesToday()} minutes (goal: 10)` : `${Facts.minutesToday()} of 10 minutes`}</b> · 10-minute goal met on <b>${goalDaysThisWeek} of the last 7 days</b>${Facts.streak() > 1 ? ` · 🔥 ${Facts.streak()}-day streak` : ''}.
+            <p class="gr-solid-count">Today: <b>${Facts.goalReachedToday() ? `✅ ${Facts.minutesToday()} minutes (goal: ${goalMinutes})` : `${Facts.minutesToday()} of ${goalMinutes} minutes`}</b> · daily goal met on <b>${goalDaysThisWeek} of the last 7 days</b>${Facts.streak() > 1 ? ` · 🔥 ${Facts.streak()}-day streak` : ''}.
             A fact counts as mastered after 3 correct answers in under 3 seconds on at least 2 different days.</p>
             <div class="gr-chips">${Facts.OPS.map(factLine).join('')}</div>
             ${tricky.length ? `<div class="gr-misc" style="margin-top:10px">🎯 Trickiest right now: ${tricky.map(f => {
@@ -477,8 +511,8 @@ const App = (() => {
             <p class="gr-solid-count">Timed challenges that mix every skill in a unit. Answers count toward skill mastery like normal practice.</p>
             <div class="gr-chips">${bossLine('3rd')}${bossLine('4th')}</div></section>`;
 
-        const report = document.getElementById('grownups-report');
-        if (report) report.innerHTML = html;
+        document.getElementById('grownups-report').innerHTML = html;
+        Rewards.renderGrownupTools(document.getElementById('grownups-tools'));
     }
 
     return {
@@ -491,10 +525,10 @@ const App = (() => {
         showWorldSelect() {
             AudioManager.click();
             const desc = document.getElementById('facts-world-desc');
-            if (desc && typeof Facts !== 'undefined') {
+            if (desc) {
                 desc.textContent = Facts.goalReachedToday()
                     ? "✅ Today's facts are done!"
-                    : `Daily + − × facts · ${Facts.minutesToday()} of 10 min today`;
+                    : `Daily × ÷ + − facts · ${Facts.minutesToday()} of ${Facts.goalMinutes()} min today`;
             }
             showScreen('screen-world-select');
         },
@@ -540,13 +574,14 @@ const App = (() => {
         },
 
         confirmExit() {
-            if (confirm('Leave this exercise? Your progress on this set will be lost.')) {
+            if (confirm("Leave this round? You keep your stars, but the round won't count.")) {
                 App.showMap();
             }
         },
 
-        showGrownups() {
+        async showGrownups() {
             AudioManager.click();
+            if (!await GrownUpGate.ask("Valerie's rewards, settings and progress report are on this page. Answer this to open it:")) return;
             renderGrownups();
             showScreen('screen-grownups');
         },
@@ -559,7 +594,7 @@ const App = (() => {
             const multTablesHTML = `
                 <div class="practice-section">
                     <h3 class="practice-section-title">✖️ Times Tables Free Play</h3>
-                    <p class="practice-section-desc">Any table from ×1 to ×12. (Fact Dash above tracks every fact and picks the ones you need most.)</p>
+                    <p class="practice-section-desc">Any table from ×1 to ×12, just for practice. (Fact Dash above picks the facts you need most, and that's where facts earn stars.)</p>
                     <div class="mult-tables-grid">
                         <button class="mult-table-btn mult-table-mixed" onclick="App.startMultiplicationPractice('mixed')">
                             🎲 Mixed (1–12)
@@ -594,7 +629,7 @@ const App = (() => {
             const factDashHTML = `
                 <div class="practice-section practice-facts">
                     <h3 class="practice-section-title">⚡ Fact Dash</h3>
-                    <p class="practice-section-desc">Single-digit + − × facts with fact maps, sprints and the fact boss. Today: ${Facts.goalReachedToday() ? '✅ done!' : `${Facts.minutesToday()} of 10 minutes`}</p>
+                    <p class="practice-section-desc">Single-digit × ÷ + − facts with fact maps, sprints and the fact boss. Today: ${Facts.goalReachedToday() ? '✅ done!' : `${Facts.minutesToday()} of ${Facts.goalMinutes()} minutes`}</p>
                     <button class="btn btn-start" onclick="FactDash.open('practice')"><span class="btn-icon">⚡</span> Open Fact Dash</button>
                 </div>
             `;

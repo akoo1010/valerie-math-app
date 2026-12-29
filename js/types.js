@@ -82,6 +82,7 @@
  * @property {() => void} showMap
  * @property {() => void} repeatLastPractice
  * @property {(unit: MathUnit) => string} resultsExtras extra results-screen buttons (HTML) for a finished unit round
+ * @property {(unit: MathUnit) => string} unitProgress what's left to open the next unit (HTML)
  */
 
 /**
@@ -113,9 +114,10 @@
 
 /**
  * @typedef {Object} SkillProgress
- * @property {number} streak
- * @property {boolean} mastered
- * @property {number} totalCorrect
+ * @property {number} streak first-try right answers in a row
+ * @property {boolean} mastered three in a row; a miss clears it
+ * @property {number|null} firstMasteredAt when it was first mastered; never cleared
+ * @property {number} totalCorrect first-try right answers
  * @property {number} totalWrong
  * @property {1|2|3} difficulty
  * @property {number|null} lastAttempt
@@ -153,15 +155,53 @@
  * @property {Object.<string, BossProgress>} bosses boss battle record per unit id
  * @property {string[]} storySeen story scenes already shown (e.g. 'prologue-3rd')
  * @property {FactsState} facts Fact Dash progress
+ * @property {ParentSettings} settings
+ * @property {RewardsState|null} rewards null until js/rewards.js first uses it
  */
 
 /**
- * One single-digit fact. Subtraction facts are the inverse of an addition
- * family: key '-:8:7' is 15 − 7 = 8.
+ * @typedef {Object} ParentSettings
+ * @property {3|5|10|15} factMinutes daily Fact Dash goal
+ */
+
+/**
+ * @typedef {Object} RewardItem
+ * @property {string} id
+ * @property {string} emoji
+ * @property {string} name
+ * @property {number} cost price in stars
+ */
+
+/**
+ * @typedef {Object} RewardsState
+ * @property {number} balance stars in the jar
+ * @property {number} lifetime stars ever earned
+ * @property {Object.<string, number>} days stars earned per day, last 14 days
+ * @property {RewardItem[]} items
+ * @property {string|null} goalId the reward she is saving for
+ * @property {{emoji: string, name: string, cost: number, at: number}[]} claims newest first
+ */
+
+/** @typedef {'x'|'/'|'+'|'-'} FactOp */
+/** @typedef {FactOp|'mix'} FactMode */
+
+/**
+ * A small goal for one Fact Dash round.
+ *
+ * @typedef {Object} RoundGoal
+ * @property {'streak'|'fast'|'tricky'|'master'|'ghost'} kind
+ * @property {number} target
+ * @property {string} text
+ * @property {string[]} [keys] the facts that count, for 'tricky'
+ */
+
+/**
+ * One single-digit fact. Subtraction and division facts are the inverse of a
+ * family: key '-:8:7' is 15 − 7 = 8 and '/:8:7' is 56 ÷ 7 = 8.
  *
  * @typedef {Object} Fact
- * @property {string} key 'x:7:8', '+:6:7', '-:8:7'
- * @property {'+'|'-'|'x'} op
+ * @property {string} key 'x:7:8', '/:8:7', '+:6:7', '-:8:7'
+ * @property {FactOp} op
  * @property {number} a
  * @property {number} b
  * @property {number} left the first number shown
@@ -174,8 +214,10 @@
 /**
  * @typedef {Object} FactsState
  * @property {Object.<string, number[]>} stats per fact: [fastHits, fastDays, lastFastDay, lastSeenDay, attempts, correct, lastMs]
- * @property {{date: string|null, ms: number, rounds: Object.<string, number>, celebrated: boolean}} daily
- * @property {string[]} goalDays dates the 10-minute goal was reached
+ * @property {string[]} everMastered facts mastered at least once
+ * @property {{date: string|null, ms: number, rounds: Object.<string, number>, goalsPaid: number, celebrated: boolean, nudged: boolean}} daily
+ * @property {string[]} goalDays dates the daily goal was reached
+ * @property {Object.<string, number[]>} roundTimes last 5 round times per mode, in ms
  * @property {Object.<string, number>} sprintBest best 60-second sprint score per mode
  * @property {{wins: number, attempts: number, bestMs: number|null}} boss fact boss record
  */

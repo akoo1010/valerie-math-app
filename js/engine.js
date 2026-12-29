@@ -10,8 +10,17 @@ const Engine = (() => {
     let currentExIndex = 0;
     /** @type {ExerciseQuestion|null} */
     let currentQuestion = null;
+    // Only first tries score. Getting it on a retry still teaches, so it's shown
+    // on the results screen, but it doesn't earn stars, medals or mastery.
     let correctCount = 0;
+    let fixedCount = 0;
+    let roundStars = 0;
+    /** @type {string[]} skills mastered for the first time this round */
+    let roundMastered = [];
+    let unitComplete = false;
     let wrongAttempts = 0;
+    /** @type {Set<string>} multiple-choice labels already tried on this question */
+    const triedLabels = new Set();
     let answered = false;
     let awaitingFeedback = false;
     /**
@@ -26,7 +35,8 @@ const Engine = (() => {
         getAllUnits() { return []; },
         showMap() {},
         repeatLastPractice() {},
-        resultsExtras() { return ''; }
+        resultsExtras() { return ''; },
+        unitProgress() { return ''; }
     };
 
     // --- Utility functions available to unit files ---
@@ -96,6 +106,55 @@ const Engine = (() => {
         return isQuestionOption(option) ? option.value : option;
     }
 
+    // Round medal by share of first-try right answers (first match wins)
+    const MEDALS = [
+        { min: 0.9, emoji: '🥇', title: 'Gold medal, Valerie!', party: true },
+        { min: 0.7, emoji: '🥈', title: 'Silver medal, Valerie!', party: true },
+        { min: 0.4, emoji: '🥉', title: 'Bronze medal, Valerie!', party: false },
+        { min: 0, emoji: '💪', title: 'Every try makes you stronger, Valerie!', party: false }
+    ];
+
+    /** Escape text for HTML (names and prices typed on the grown-ups page included). */
+    function escapeHtml(text) {
+        return String(text).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+    }
+
+    /**
+     * Tries before the answer is shown. Choices get fewer, because three tries on
+     * four options is right 75% of the time by guessing, and on two it's always right.
+     * @param {ExerciseQuestion} question
+     */
+    function maxAttempts(question) {
+        if (question.type === 'true-false') return 1;
+        if (question.type === 'multiple-choice') return question.options && question.options.length <= 2 ? 1 : 2;
+        return 3;
+    }
+
+    /**
+     * Human-readable correct answer (option label, "True"/"False", or the number with its unit).
+     * @param {ExerciseQuestion} question
+     */
+    function describeAnswer(question) {
+        if (question.type === 'multiple-choice' && Array.isArray(question.options)) {
+            const opt = question.options.find(o => Object.is(getOptionValue(o), question.answer));
+            if (opt !== undefined) return getOptionLabel(opt);
+        }
+        if (question.type === 'true-false') return question.answer ? 'True' : 'False';
+        if (question.type === 'grid-click') return `${question.targetCount} tiles`;
+        if (question.type === 'fraction-click') return `${question.targetNumerator} of ${question.parts} parts`;
+        const n = typeof question.answer === 'number' ? question.answer.toLocaleString() : String(question.answer);
+        return `${question.inputPrefix || ''}${n}${question.inputSuffix ? ' ' + question.inputSuffix : ''}`;
+    }
+
+    /** Light up the right choice once the answer is given away, so she sees it on the question itself. */
+    function revealChoice(question) {
+        const label = describeAnswer(question);
+        document.querySelectorAll('#exercise-body .btn-answer').forEach(btn => {
+            const own = btn.dataset.label || '';
+            if (own === label || (question.type === 'true-false' && own.startsWith(label))) btn.classList.add('correct');
+        });
+    }
+
     // --- Rendering helpers ---
     /**
      * @param {ExerciseQuestion} question
@@ -108,6 +167,7 @@ const Engine = (() => {
         currentQuestion = question;
         if (!isRetry) {
             wrongAttempts = 0;
+            triedLabels.clear();
         }
         answered = false;
         awaitingFeedback = false;
@@ -179,11 +239,16 @@ const Engine = (() => {
             btn.textContent = getOptionLabel(opt);
             btn.dataset.label = getOptionLabel(opt);
             if (i < 9) addKeyHint(btn, String(i + 1));
+            if (triedLabels.has(btn.dataset.label)) {
+                btn.disabled = true;
+                btn.classList.add('disabled', 'tried');
+            }
             const value = getOptionValue(opt);
             btn.addEventListener('click', () => {
                 AudioManager.click();
                 const isCorrect = checkAnswer(value, question);
                 if (isCorrect === null) return; // attempt ignored (already answered)
+                if (!isCorrect) triedLabels.add(btn.dataset.label);
                 // Disable all after answering
                 div.querySelectorAll('.btn-answer').forEach(b => b.classList.add('disabled'));
                 btn.classList.add(isCorrect ? 'correct' : 'incorrect');
@@ -423,7 +488,7 @@ const Engine = (() => {
             handleCorrect(question);
         } else {
             handleWrong(question, userAnswer);
-            if (wrongAttempts >= 3) answered = true;
+            if (wrongAttempts >= maxAttempts(question)) answered = true;
         }
         // Advance the bar and repaint the ⭐ counter the instant the question is
         // resolved (while the feedback bar is still up), instead of one question late.
@@ -433,10 +498,26 @@ const Engine = (() => {
 
     /** @param {ExerciseQuestion} question */
     function handleCorrect(question) {
-        correctCount++;
         const skillId = question.skillId || `${currentUnit.id}_ex${currentExIndex}`;
         const unitId = currentExercises[currentExIndex]?._sourceUnitId || currentUnit.id;
-        Adaptive.recordCorrect(skillId, unitId, wrongAttempts === 0);
+        const firstTry = wrongAttempts === 0;
+        const { newlyMastered } = Adaptive.recordCorrect(skillId, unitId, firstTry);
+
+        let starNote = '';
+        if (!firstTry) {
+            fixedCount++;
+        } else {
+            correctCount++;
+            if (earnsStars()) {
+                roundStars += Rewards.earn(Rewards.STARS.firstTry);
+                starNote = `+${Rewards.STARS.firstTry} ⭐`;
+                if (newlyMastered) {
+                    roundStars += Rewards.earn(Rewards.STARS.skillMastered);
+                    roundMastered.push(skillId);
+                    starNote = `🏅 Skill mastered: ${escapeHtml(SkillNames[skillId] || skillId)}! +${Rewards.STARS.firstTry + Rewards.STARS.skillMastered} ⭐`;
+                }
+            }
+        }
 
         AudioManager.correct();
 
@@ -457,9 +538,7 @@ const Engine = (() => {
         }
 
         // Show feedback (recovery message if student got it after wrong attempts)
-        const isRecovery = wrongAttempts > 0;
-        const encouragement = isRecovery ? Adaptive.getRecoveryMessage() : Adaptive.getEncouragement(true);
-        showFeedback(true, encouragement);
+        showFeedback(true, firstTry ? Adaptive.getEncouragement(true) : Adaptive.getRecoveryMessage(), { starNote });
 
         // Streak message
         const streakMsg = Adaptive.getStreakMessage();
@@ -489,58 +568,61 @@ const Engine = (() => {
         // unrelated answers — even on a different scenario of the same skill.
         let hintText = '';
         const targetMisconception = result && result.lastMisconception;
+        const triesLeft = maxAttempts(question) - wrongAttempts;
 
-        if (wrongAttempts === 1 && question.hint1) {
+        if (triesLeft <= 0) {
+            hintText = question.hint3 || `You just discovered something new! The answer is ${question.answer} 🌟`;
+            revealChoice(question);
+        } else if (wrongAttempts === 1 && question.hint1) {
             // Use targeted hint if available for this misconception
             if (targetMisconception && question.misconceptionHints && question.misconceptionHints[targetMisconception]) {
                 hintText = question.misconceptionHints[targetMisconception];
             } else {
                 hintText = question.hint1;
             }
-        } else if (wrongAttempts === 2 && question.hint2) {
+        } else if (question.hint2) {
             hintText = question.hint2;
-        } else if (wrongAttempts >= 3) {
-            hintText = question.hint3 || `You just discovered something new! The answer is ${question.answer} 🌟`;
         }
 
         // Add friendly prefixes to hints (not on answer reveal)
-        if (hintText && wrongAttempts < 3) {
+        if (hintText && triesLeft > 0) {
             const prefix = wrongAttempts === 1 ? "Here's a tip: " : "Think about it this way: ";
             hintText = prefix + hintText;
         }
 
-        showFeedback(false, Adaptive.getEncouragement(false), hintText);
+        showFeedback(false, Adaptive.getEncouragement(false), { hintText, triesLeft });
     }
 
     /**
      * @param {boolean} isCorrect
      * @param {string} message
-     * @param {string} [hintText]
+     * @param {{hintText?: string, triesLeft?: number, starNote?: string}} [extra]
      */
-    function showFeedback(isCorrect, message, hintText) {
+    function showFeedback(isCorrect, message, { hintText = '', triesLeft = 0, starNote = '' } = {}) {
         const fb = document.getElementById('exercise-feedback');
         fb.className = `exercise-feedback show ${isCorrect ? 'correct' : 'incorrect'}`;
 
-        let detailHTML = '';
-        if (hintText) {
-            detailHTML = `<div class="feedback-detail">💡 ${hintText}</div>`;
-        }
+        const details = [];
+        if (hintText) details.push(`💡 ${hintText}`);
         if (isCorrect) {
             const streakMsg = Adaptive.getStreakMessage();
-            if (streakMsg) {
-                detailHTML = `<div class="feedback-detail">${streakMsg}</div>`;
-            }
+            if (starNote) details.push(`<span class="feedback-stars">${starNote}</span>`);
+            if (streakMsg && wrongAttempts === 0) details.push(streakMsg);
         }
+        const detailHTML = details.length ? `<div class="feedback-detail">${details.join(' · ')}</div>` : '';
+        const nextLabel = isCorrect ? 'Continue →'
+            : triesLeft <= 0 ? "Let's Keep Going →"
+            : triesLeft === 1 ? 'One More Try! 🌟' : 'Try Again! 💪';
 
         fb.innerHTML = `
             <div class="feedback-content">
-                <span class="feedback-icon">${isCorrect ? '🎉' : (wrongAttempts >= 3 ? '💡' : '💪')}</span>
+                <span class="feedback-icon">${isCorrect ? '🎉' : (triesLeft <= 0 ? '💡' : '💪')}</span>
                 <div>
                     <div class="feedback-text">${message}</div>
                     ${detailHTML}
                 </div>
             </div>
-            <button class="feedback-btn" onclick="Engine.nextAfterFeedback(${isCorrect})">${isCorrect ? 'Continue →' : (wrongAttempts >= 3 ? 'Let\'s Keep Going →' : (wrongAttempts === 1 ? 'Try Again! 💪' : 'One More Try! 🌟'))}</button>
+            <button class="feedback-btn" onclick="Engine.nextAfterFeedback(${isCorrect})">${nextLabel}</button>
         `;
     }
 
@@ -644,6 +726,11 @@ const Engine = (() => {
         document.getElementById('screen-exercise').appendChild(overlay);
     }
 
+    /** Free-play tables, and replays of a unit she has completely mastered, earn no stars. */
+    function earnsStars() {
+        return !unitComplete && currentExercises[currentExIndex]?._sourceUnitId !== 'mult-tables';
+    }
+
     /**
      * @param {boolean} [resolved] true once the current question is answered, so
      *   the bar counts it complete (and reaches 100% on the last question).
@@ -655,7 +742,7 @@ const Engine = (() => {
         const total = currentExercises.length;
         bar.style.width = `${((currentExIndex + (resolved ? 1 : 0)) / total) * 100}%`;
         text.textContent = `Skill ${currentExIndex + 1} of ${total}`;
-        stars.textContent = `⭐ ${correctCount}`;
+        stars.textContent = `⭐ +${roundStars}`;
     }
 
     return {
@@ -686,6 +773,10 @@ const Engine = (() => {
             currentExercises = exercises;
             currentExIndex = 0;
             correctCount = 0;
+            fixedCount = 0;
+            roundStars = 0;
+            roundMastered = [];
+            unitComplete = unit.id !== 'practice' && Adaptive.getUnitMastery(unit).complete;
 
             navigation.showScreen('screen-exercise');
 
@@ -741,9 +832,9 @@ const Engine = (() => {
          */
         nextAfterFeedback(wasCorrect) {
             hideFeedback();
-            if (wasCorrect || wrongAttempts >= 3) {
+            if (wasCorrect || wrongAttempts >= maxAttempts(currentQuestion)) {
                 // One question resolved (correct or answer revealed) — count it toward today's goal.
-                Adaptive.recordDailyQuestion(wasCorrect);
+                Adaptive.recordDailyQuestion(wasCorrect && wrongAttempts === 0);
                 currentExIndex++;
                 if (currentExIndex >= currentExercises.length) {
                     this.showResults();
@@ -758,22 +849,18 @@ const Engine = (() => {
 
         // Show results screen
         showResults() {
-            const pct = currentExercises.length > 0 ? correctCount / currentExercises.length : 0;
-            let starsEarned = 0;
-            if (pct >= 0.9) starsEarned = 3;
-            else if (pct >= 0.7) starsEarned = 2;
-            else if (pct >= 0.4) starsEarned = 1;
+            const total = currentExercises.length;
+            const pct = total > 0 ? correctCount / total : 0;
+            const medal = MEDALS.find(m => pct >= m.min);
+            const isPractice = currentUnit.id === 'practice';
 
-            // Record in adaptive system (practice mode doesn't track unit-level completion)
-            if (currentUnit.id !== 'practice') {
-                const _unitState = Adaptive.getState().units[currentUnit.id] || { completed: [] };
-                const _nextSlot = Math.min(_unitState.completed.length, currentUnit.exerciseCount - 1);
-                Adaptive.completeExercise(currentUnit.id, _nextSlot, starsEarned);
-                Adaptive.checkUnlocks(navigation.getAllUnits());
-            }
+            // Practice Zone runs don't count as a round of any unit, but a skill
+            // mastered there can still open the next unit.
+            if (!isPractice) Adaptive.recordRound(currentUnit.id);
+            const opened = Adaptive.checkUnlocks(navigation.getAllUnits());
 
             // Celebration
-            if (starsEarned >= 2) {
+            if (medal.party || opened.length > 0) {
                 AudioManager.fanfare();
                 setTimeout(() => {
                     Animations.celebrate();
@@ -791,47 +878,46 @@ const Engine = (() => {
                 AudioManager.fanfare();
                 setTimeout(() => Animations.emojiRain(), 500);
             }
-            const dailyBandHTML = showDailyBand
-                ? `<div class="daily-goal-band">🎯 Daily goal complete — ${daily.answeredToday} questions today! See you tomorrow, Valerie! 🌟</div>`
+
+            const freePlay = currentExercises.every(ex => ex._sourceUnitId === 'mult-tables');
+            const starLines = freePlay || unitComplete ? [] : [
+                { label: 'Right on the first try', stars: correctCount * Rewards.STARS.firstTry },
+                ...roundMastered.map(id => ({ label: `🏅 Mastered: ${SkillNames[id] || id}`, stars: Rewards.STARS.skillMastered }))
+            ];
+            const starNote = freePlay ? 'Free play is just for practice. ⚡ Fact Dash is where facts earn stars!'
+                : unitComplete ? "👑 You've mastered every skill here, so this was a review round. New skills, facts and bosses earn stars!"
                 : '';
 
-            // Render results
-            const content = document.getElementById('results-content');
-            const titles = {
-                3: "🏆 INCREDIBLE, Valerie!",
-                2: "🌟 Great Job, Valerie!",
-                1: "👍 Good Effort, Valerie!",
-                0: "💪 Keep Practicing, Valerie!"
-            };
-
-            content.innerHTML = `
-                <div class="results-icon">${starsEarned >= 2 ? '🎉' : '🌟'}</div>
-                <h2 class="results-title">${titles[starsEarned]}</h2>
-                <p class="results-subtitle">${currentUnit.title}</p>
-                ${dailyBandHTML}
-                <div class="results-stars">
-                    ${[1,2,3].map(i => `<span class="result-star ${i <= starsEarned ? 'earned' : ''}" style="animation-delay: ${i * 0.2}s">⭐</span>`).join('')}
-                </div>
+            document.getElementById('results-content').innerHTML = `
+                <div class="results-icon">${medal.emoji}</div>
+                <h2 class="results-title">${medal.title}</h2>
+                <p class="results-subtitle">${escapeHtml(currentUnit.title)}</p>
+                ${showDailyBand
+                    ? `<div class="daily-goal-band">🎯 Daily goal complete — ${daily.answeredToday} questions today! See you tomorrow, Valerie! 🌟</div>`
+                    : ''}
+                ${opened.map(unit => `<div class="boss-unlock">🔓 <b>${escapeHtml(unit.title)}</b> is open!</div>`).join('')}
                 <div class="results-stats">
                     <div class="stat-box">
-                        <div class="stat-value">${correctCount}</div>
-                        <div class="stat-label">Correct</div>
+                        <div class="stat-value">${correctCount}/${total}</div>
+                        <div class="stat-label">First try</div>
                     </div>
                     <div class="stat-box">
-                        <div class="stat-value">${currentExercises.length}</div>
-                        <div class="stat-label">Total</div>
+                        <div class="stat-value">${fixedCount}</div>
+                        <div class="stat-label">Fixed on a retry</div>
                     </div>
                     <div class="stat-box">
-                        <div class="stat-value">${Math.round(pct * 100)}%</div>
-                        <div class="stat-label">Score</div>
+                        <div class="stat-value">+${roundStars}</div>
+                        <div class="stat-label">⭐ Stars</div>
                     </div>
                 </div>
+                ${Rewards.earnedHTML(starLines, starNote)}
+                ${isPractice ? '' : navigation.unitProgress(currentUnit)}
                 <div class="results-buttons">
-                    ${currentUnit.id === 'practice'
+                    ${isPractice
                         ? `<button class="btn btn-primary" onclick="Engine.repeatPractice()">🔄 Practice Again</button>
                            <button class="btn btn-success" onclick="Engine.goToMap()">🗺️ Back to Map</button>`
                         : `${navigation.resultsExtras(currentUnit)}
-                           <button class="btn btn-primary" onclick="Engine.startUnit(Engine.getCurrentUnit(), Engine.getCurrentUnit().getExercises())">🔄 Try Again</button>
+                           <button class="btn btn-primary" onclick="Engine.startUnit(Engine.getCurrentUnit(), Engine.getCurrentUnit().getExercises())">🔄 Play Again</button>
                            <button class="btn btn-success" onclick="Engine.goToMap()">🗺️ Back to Map</button>`
                     }
                 </div>
@@ -870,21 +956,10 @@ const Engine = (() => {
             document.querySelectorAll('#exercise-body input, #exercise-body button.btn-primary').forEach(el => { el.disabled = true; });
         },
 
-        /**
-         * Human-readable correct answer (option label, "True"/"False", or the number with its unit).
-         * @param {ExerciseQuestion} question
-         */
-        describeAnswer(question) {
-            if (question.type === 'multiple-choice' && Array.isArray(question.options)) {
-                const opt = question.options.find(o => Object.is(getOptionValue(o), question.answer));
-                if (opt !== undefined) return getOptionLabel(opt);
-            }
-            if (question.type === 'true-false') return question.answer ? 'True' : 'False';
-            if (question.type === 'grid-click') return `${question.targetCount} tiles`;
-            if (question.type === 'fraction-click') return `${question.targetNumerator} of ${question.parts} parts`;
-            const n = typeof question.answer === 'number' ? question.answer.toLocaleString() : String(question.answer);
-            return `${question.inputPrefix || ''}${n}${question.inputSuffix ? ' ' + question.inputSuffix : ''}`;
-        },
+        describeAnswer,
+        revealChoice,
+        maxAttempts,
+        escapeHtml,
 
         /**
          * Start the practice zone with generated exercises.

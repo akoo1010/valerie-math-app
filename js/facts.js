@@ -1,24 +1,27 @@
 /* ===== FACT FLUENCY CORE ===== */
-/* The 300 single-digit facts — addition (0+0 … 9+9), subtraction within 20
-   (the inverse of each addition fact, e.g. 15 − 7 = 8) and multiplication
-   (0×0 … 9×9) — with a strategy tip for each, per-fact mastery tracking, and
-   the builders that decide which facts she practices next.
+/* The 390 single-digit facts — multiplication (0×0 … 9×9), division (the inverse
+   of each multiplication fact, e.g. 56 ÷ 7 = 8), addition (0+0 … 9+9) and
+   subtraction within 20 (e.g. 15 − 7 = 8) — with a strategy tip for each,
+   per-fact mastery tracking, and the builders that decide which facts she
+   practices next and what each round's goal is.
    No DOM in here, so scripts/check-generators.js can verify every fact and tip. */
 /// <reference path="./types.js" />
 
 const Facts = (() => {
-    const OPS = ['+', '-', 'x'];
-    const SYMBOL = { '+': '+', '-': '−', 'x': '×' };
-    const OP_NAME = { '+': 'Addition', '-': 'Subtraction', 'x': 'Multiplication', mix: 'Mixed' };
+    const OPS = ['x', '/', '+', '-'];
+    const SYMBOL = { 'x': '×', '/': '÷', '+': '+', '-': '−' };
+    const OP_NAME = { 'x': 'Multiplication', '/': 'Division', '+': 'Addition', '-': 'Subtraction', mix: 'Mixed' };
 
     const FAST_MS = 3000;                  // a correct answer this fast counts toward mastery (⚡)
-    const ROUND_SIZE = 25;
-    const DAILY_GOAL_MS = 10 * 60 * 1000;  // 10 minutes a day
+    const ROUND_SIZE = 20;
     const FOCUS = [6, 7, 8];               // her weakest numbers: facts with these come first
     const REVIEW_AFTER_DAYS = 3;           // mastered facts come back for a check after this many days
     const MAX_COUNTED_MS = 30000;          // one fact never adds more than this to today's time
+    const GHOST_ROUNDS = 5;                // the ghost is her best of this many recent rounds
+    const GHOST_MIN_ACCURACY = 0.8;        // sloppier rounds don't set a time or beat one
+    const PAID_GOALS_PER_DAY = 3;          // round goals earn stars this many times a day, so easy rounds can't be farmed
 
-    // Slots in a fact's stat array (kept as an array so 300 facts stay small in the cloud save)
+    // Slots in a fact's stat array (kept as an array so 390 facts stay small in the cloud save)
     const FAST_HITS = 0, FAST_DAYS = 1, LAST_FAST_DAY = 2, LAST_SEEN_DAY = 3, ATTEMPTS = 4, CORRECT = 5, LAST_MS = 6;
     const STAT_LENGTH = 7;
 
@@ -83,18 +86,31 @@ const Facts = (() => {
         }
     }
 
+    // p ÷ b = a
+    function divTip(p, b, a) {
+        if (a === 0) return `Zero shared into ${b === 1 ? '1 group' : `${b} groups`} is still zero: 0 ÷ ${b} = 0.`;
+        if (b === 1) return `Dividing by 1 keeps the number the same: ${p} ÷ 1 = ${p}.`;
+        if (a === 1) return `A number divided by itself is 1: ${p} ÷ ${b} = 1.`;
+        if (b === 2) return `Dividing by 2 is finding half: ${a} + ${a} = ${p}, so half of ${p} is ${a}.`;
+        if (a <= 5) {
+            const jumps = Array.from({ length: a }, (_, i) => b * (i + 1)).join(', ');
+            return `Count by ${b}s to ${p}: ${jumps}. That's ${a} jumps, so ${p} ÷ ${b} = ${a}.`;
+        }
+        return `Start with 5 groups of ${b}: 5 × ${b} = ${5 * b}. That leaves ${p - 5 * b}, which is ${a - 5} more ${a === 6 ? 'group' : 'groups'}. 5 + ${a - 5} = ${a}, so ${p} ÷ ${b} = ${a}.`;
+    }
+
     // --- The facts ---------------------------------------------------------
 
     /** @returns {Fact} */
     function makeFact(op, a, b) {
-        const left = op === '-' ? a + b : a;           // subtraction family: (a + b) − b = a
-        const right = b;
-        const answer = op === '+' ? a + b : op === '-' ? a : a * b;
-        return {
-            key: keyOf(op, a, b), op, a, b, left, right, answer,
-            text: `${left} ${SYMBOL[op]} ${right}`,
-            tip: op === '+' ? addTip(a, b) : op === '-' ? subTip(a + b, b, a) : mulTip(a, b)
-        };
+        // − and ÷ undo a + or × fact: (a + b) − b = a, (a × b) ÷ b = a
+        const { left, answer, tip } = {
+            'x': () => ({ left: a, answer: a * b, tip: mulTip(a, b) }),
+            '/': () => ({ left: a * b, answer: a, tip: divTip(a * b, b, a) }),
+            '+': () => ({ left: a, answer: a + b, tip: addTip(a, b) }),
+            '-': () => ({ left: a + b, answer: a, tip: subTip(a + b, b, a) })
+        }[op]();
+        return { key: keyOf(op, a, b), op, a, b, left, right: b, answer, text: `${left} ${SYMBOL[op]} ${b}`, tip };
     }
 
     /** @type {Record<string, Fact[]>} */
@@ -104,7 +120,7 @@ const Facts = (() => {
     OPS.forEach(op => {
         ALL[op] = [];
         for (let a = 0; a <= 9; a++) {
-            for (let b = 0; b <= 9; b++) {
+            for (let b = op === '/' ? 1 : 0; b <= 9; b++) { // no dividing by 0
                 const fact = makeFact(op, a, b);
                 ALL[op].push(fact);
                 BY_KEY[fact.key] = fact;
@@ -202,9 +218,10 @@ const Facts = (() => {
      *   ~40% facts she's learning (6s, 7s and 8s first)
      *   ~20% almost-mastered facts (ones not seen today first, so they can master on a new day)
      *   ~10% mastered facts due for a check
-     *   the rest new facts (6s, 7s, 8s first) — fewer while the learning pile is big
+     *   the rest new facts (6s, 7s, 8s first) — fewer while the learning pile is big.
+     *   New ÷ facts start with the ones whose × fact she already knows.
      *
-     * @param {{op: '+'|'-'|'x'|'mix', stats: Object<string, number[]>, today: number, size?: number, family?: number|null, random?: () => number}} opts
+     * @param {{op: FactMode, stats: Object<string, number[]>, today: number, size?: number, family?: number|null, random?: () => number}} opts
      * @returns {Fact[]}
      */
     function buildRound({ op, stats, today, size = ROUND_SIZE, family = null, random = Math.random }) {
@@ -224,7 +241,10 @@ const Facts = (() => {
             .sort((x, y) => (Number(lastSeen(x) === today) - Number(lastSeen(y) === today)) || focusFirst(x, y));
         const due = pool.filter(f => lv(f) === MASTERED && today - lastSeen(f) >= REVIEW_AFTER_DAYS)
             .sort((x, y) => lastSeen(x) - lastSeen(y));
-        const fresh = shuffle(pool.filter(f => lv(f) === NEW), random).sort(focusFirst);
+        const timesKnown = (/** @type {Fact} */ f) => op === '/'
+            && [keyOf('x', f.a, f.b), keyOf('x', f.b, f.a)].some(key => levelOf(stats[key]) >= ALMOST);
+        const fresh = shuffle(pool.filter(f => lv(f) === NEW), random)
+            .sort((x, y) => (Number(timesKnown(y)) - Number(timesKnown(x))) || focusFirst(x, y));
         const mastered = shuffle(pool.filter(f => lv(f) === MASTERED), random).sort((x, y) => lastSeen(x) - lastSeen(y));
 
         const picks = [];
@@ -248,16 +268,19 @@ const Facts = (() => {
     }
 
     /**
-     * One fact for the 60-second sprint: mostly facts she's fast at (to rack up
-     * points), mixed with facts she's still working on.
+     * One fact for a sprint or a boss shield: mostly facts she's fast at (to rack
+     * up points), mixed with facts she's still working on.
+     * @param {{op: FactMode|FactOp[], stats: Object<string, number[]>, lastKey?: string|null, random?: () => number}} opts
      */
     function pickSprintFact({ op, stats, lastKey = null, random = Math.random }) {
-        const ops = op === 'mix' ? OPS : [op];
+        const ops = op === 'mix' ? OPS : [op].flat();
         const pool = ops.flatMap(o => ALL[o]).filter(f => f.key !== lastKey);
         const strong = pool.filter(f => levelOf(stats[f.key]) >= ALMOST);
         const weak = pool.filter(f => levelOf(stats[f.key]) < ALMOST && (isFocus(f) || levelOf(stats[f.key]) === LEARNING));
+        // With only a few known facts, leaning on them would repeat the same ones
+        const strongShare = strong.length >= 10 ? 0.6 : strong.length / pool.length;
         let list = pool;
-        if (strong.length && (!weak.length || random() < 0.6)) list = strong;
+        if (strong.length && (!weak.length || random() < strongShare)) list = strong;
         else if (weak.length) list = weak;
         return list[Math.floor(random() * list.length)];
     }
@@ -274,12 +297,64 @@ const Facts = (() => {
         return spreadOut(shuffle([...weak, ...almost, ...fresh, ...rest].slice(0, size), random));
     }
 
+    // --- Round goals ---------------------------------------------------------
+
+    /**
+     * One small goal for a round, always reachable with the facts in it.
+     * About half the time (when there are any) it's mastering facts that are one
+     * fast answer away, since that's the most direct sign of learning.
+     *
+     * @param {{queue: Fact[], stats: Object<string, number[]>, today: number, ghostMs?: number|null, random?: () => number}} opts
+     * @returns {RoundGoal}
+     */
+    function pickGoal({ queue, stats, today, ghostMs = null, random = Math.random }) {
+        const facts = [...new Set(queue)];
+        const nearlyMastered = facts.filter(f => levelOf(stats[f.key]) !== MASTERED
+            && levelOf(applyAnswer(stats[f.key], true, FAST_MS, today)) === MASTERED);
+        if (nearlyMastered.length >= 2 && random() < 0.5) {
+            const target = Math.min(3, Math.ceil(nearlyMastered.length / 2));
+            return { kind: 'master', target, text: `Master ${target} fact${target === 1 ? '' : 's'}` };
+        }
+        const tricky = facts.filter(f => levelOf(stats[f.key]) === LEARNING).map(f => f.key);
+        const wasFast = facts.filter(f => stats[f.key] && stats[f.key][CORRECT] > 0 && stats[f.key][LAST_MS] <= FAST_MS).length;
+        const fastTarget = Math.min(18, Math.max(5, wasFast + 2));
+        /** @type {RoundGoal[]} */
+        const goals = [
+            { kind: 'streak', target: 10, text: 'Get 10 right in a row' },
+            { kind: 'fast', target: fastTarget, text: `Beat the ⚡ bar ${fastTarget} times` }
+        ];
+        if (tricky.length >= 3) {
+            const target = Math.min(5, tricky.length);
+            goals.push({ kind: 'tricky', target, keys: tricky, text: `Get ${target} of your tricky facts right` });
+        }
+        if (ghostMs) goals.push({ kind: 'ghost', target: 1, text: 'Beat your ghost 👻' });
+        return goals[Math.floor(random() * goals.length)];
+    }
+
+    /**
+     * How far a round has come toward its goal (the ghost race is only decided at the end).
+     * @param {RoundGoal} goal
+     * @param {{results: {fact: Fact, correct: boolean, ms: number}[], bestStreak: number, mastered: Fact[], beatGhost?: boolean}} round
+     */
+    function goalCount(goal, { results, bestStreak, mastered, beatGhost = false }) {
+        switch (goal.kind) {
+            case 'streak': return bestStreak;
+            case 'fast': return results.filter(r => r.correct && r.ms <= FAST_MS).length;
+            case 'tricky': return new Set(results.filter(r => r.correct && goal.keys.includes(r.fact.key)).map(r => r.fact.key)).size;
+            case 'master': return mastered.length;
+            default: return beatGhost ? 1 : 0;
+        }
+    }
+
     // --- Progress (reads/writes Adaptive's saved state) -------------------
 
     function state() { return Adaptive.getFactsState(); }
 
+    /** Today's goal, as set on the grown-ups page. */
+    function goalMinutes() { return Adaptive.getSettings().factMinutes; }
+
     return {
-        OPS, SYMBOL, OP_NAME, FAST_MS, ROUND_SIZE, DAILY_GOAL_MS, FOCUS, MAX_COUNTED_MS,
+        OPS, SYMBOL, OP_NAME, FAST_MS, ROUND_SIZE, FOCUS, MAX_COUNTED_MS, GHOST_MIN_ACCURACY,
         NEW, LEARNING, ALMOST, MASTERED, LEVEL_NAME,
         STAT_LENGTH,
 
@@ -293,6 +368,8 @@ const Facts = (() => {
         buildRound,
         pickSprintFact,
         bossDeck,
+        pickGoal,
+        goalCount,
 
         /** Current mastery level of a fact. */
         level(fact) { return levelOf(state().stats[fact.key]); },
@@ -300,39 +377,62 @@ const Facts = (() => {
         stats() { return state().stats; },
 
         /**
-         * Record one answer (first try only — not the retype after a miss).
-         * @returns {{before: number, after: number}} mastery level before/after
+         * Record one answer (first try only — not the retype after a miss), and
+         * pay the star the first time ever that a fact is mastered.
+         * @returns {{newlyMastered: boolean, stars: number}} newlyMastered: this answer mastered it
          */
         recordAnswer(fact, correct, ms) {
             const facts = state();
             const before = levelOf(facts.stats[fact.key]);
             facts.stats[fact.key] = applyAnswer(facts.stats[fact.key], correct, ms, dayNumber());
+            const after = levelOf(facts.stats[fact.key]);
+            const newlyMastered = before !== MASTERED && after === MASTERED;
+            let stars = 0;
+            // `before` covers facts mastered before stars worked this way: noted, not paid
+            if ((before === MASTERED || after === MASTERED) && !facts.everMastered.includes(fact.key)) {
+                facts.everMastered.push(fact.key);
+                if (newlyMastered) stars = Rewards.earn(Rewards.STARS.factMastered);
+            }
             Adaptive.commitFacts();
-            return { before, after: levelOf(facts.stats[fact.key]) };
+            return { newlyMastered, stars };
         },
 
         /**
-         * Add practice time toward today's 10 minutes.
+         * Add practice time toward today's minutes, and pay the stars for finishing them.
          * @returns {{reachedNow: boolean}} true the moment today's goal is reached
          */
         addTime(ms) {
             const facts = state();
-            const before = facts.daily.ms;
             facts.daily.ms += Math.max(0, Math.min(Math.round(ms), MAX_COUNTED_MS));
-            const reachedNow = before < DAILY_GOAL_MS && facts.daily.ms >= DAILY_GOAL_MS;
-            if (reachedNow && !facts.goalDays.includes(facts.daily.date)) {
+            // Once a day, even if the goal changes on the grown-ups page afterwards
+            const reachedNow = facts.daily.ms >= goalMinutes() * 60000 && !facts.goalDays.includes(facts.daily.date);
+            if (reachedNow) {
                 facts.goalDays.push(facts.daily.date);
                 if (facts.goalDays.length > 60) facts.goalDays = facts.goalDays.slice(-60);
+                Rewards.earn(Rewards.STARS.factDay);
             }
             Adaptive.commitFacts();
             return { reachedNow };
         },
 
+        goalMinutes,
         msToday() { return state().daily.ms; },
         minutesToday() { return Math.floor(state().daily.ms / 60000); },
-        goalReachedToday() { return state().daily.ms >= DAILY_GOAL_MS; },
+        goalReachedToday() {
+            const { daily, goalDays } = state();
+            return daily.ms >= goalMinutes() * 60000 || goalDays.includes(daily.date);
+        },
 
-        /** Days in a row (ending today, or yesterday if today isn't done yet) with the 10 minutes done. */
+        /** True once a day, before she has done any facts: the guide's one reminder. */
+        takeNudge() {
+            const { daily } = state();
+            if (!Adaptive.isLoaded() || daily.nudged || daily.ms > 0) return false;
+            daily.nudged = true;
+            Adaptive.commitFacts({ practiced: false });
+            return true;
+        },
+
+        /** Days in a row (ending today, or yesterday if today isn't done yet) with the daily goal met. */
         streak() {
             const done = new Set(state().goalDays);
             const d = new Date();
@@ -349,7 +449,31 @@ const Facts = (() => {
             Adaptive.commitFacts();
         },
 
-        /** @param {'+'|'-'|'x'} op */
+        /** The time to beat in this kind of round, or null before she has set one. */
+        ghostMs(op) {
+            const times = state().roundTimes[op];
+            return times ? Math.min(...times) : null;
+        },
+
+        /** Remember a finished round's time. Only recent ones are kept, so one lucky round doesn't stay out of reach. */
+        recordRoundTime(op, ms) {
+            const { roundTimes } = state();
+            roundTimes[op] = [...(roundTimes[op] || []), Math.max(1, Math.round(ms))].slice(-GHOST_ROUNDS);
+            Adaptive.commitFacts();
+        },
+
+        /** Stars the next round goal is worth (0 once today's paid goals are used up). */
+        goalStars() { return state().daily.goalsPaid < PAID_GOALS_PER_DAY ? Rewards.STARS.factGoal : 0; },
+
+        /** Pay for a round goal she just met. @returns {number} stars paid */
+        payGoal() {
+            const stars = Rewards.earn(this.goalStars());
+            if (stars) state().daily.goalsPaid++;
+            Adaptive.commitFacts();
+            return stars;
+        },
+
+        /** @param {FactOp} op */
         counts(op) {
             const stats = state().stats;
             const c = { [NEW]: 0, [LEARNING]: 0, [ALMOST]: 0, [MASTERED]: 0 };
@@ -358,20 +482,21 @@ const Facts = (() => {
         },
 
         /**
-         * Which operation the next round should practice: rotate through the
-         * operations (weakest first) with a mixed round every fourth time.
-         * @returns {'+'|'-'|'x'|'mix'}
+         * Which operation the next round should practice: × and ÷ take turns, weaker
+         * one first. + or − joins in only while she has facts there she's missing.
+         * @returns {FactOp}
          */
         recommendOp() {
-            const stats = state().stats;
+            const { stats, daily } = state();
+            const learning = op => ALL[op].filter(f => levelOf(stats[f.key]) === LEARNING).length;
             const weakness = op => ALL[op].reduce((sum, f) => {
                 const lv = levelOf(stats[f.key]);
                 return sum + (lv === LEARNING ? 2 : lv === ALMOST ? 1 : lv === NEW && isFocus(f) ? 0.5 : 0);
             }, 0);
-            const order = ['x', '+', '-'].sort((p, q) => weakness(q) - weakness(p));
-            const rounds = state().daily.rounds;
-            const done = OPS.reduce((n, op) => n + (rounds[op] || 0), 0) + (rounds.mix || 0);
-            return [...order, 'mix'][done % 4];
+            const shaky = ['+', '-'].filter(op => learning(op) > 0).sort((p, q) => learning(q) - learning(p));
+            const turns = [...['x', '/'].sort((p, q) => weakness(q) - weakness(p)), ...shaky.slice(0, 1)];
+            const played = op => daily.rounds[op] || 0;
+            return turns.reduce((best, op) => (played(op) < played(best) ? op : best));
         },
 
         /** Facts she misses most right now (for the grown-ups page). */

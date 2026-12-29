@@ -2,6 +2,7 @@
 /* A timed fight against a unit's boss. Each question gets one try:
      - right answer  → the boss loses 1 HP (2 HP for a fast ⚡ critical hit)
      - wrong / time's up → Valerie loses a heart and sees the right answer
+       (or her 🛡️ shield, if she charged one with a few quick facts first)
    Win before the hearts run out to earn the world's collectible, a story chapter,
    and the next unit. Wins record a best time to race against on rematches.
    Reuses the exercise screen and Engine's question rendering. */
@@ -27,6 +28,9 @@ const Boss = (() => {
      * @property {number} lastIndex
      * @property {number} hp
      * @property {number} hearts
+     * @property {boolean} shielded she charged a shield for this battle
+     * @property {boolean} shieldUp the shield hasn't been used yet
+     * @property {{label: string, stars: number}[]} earned stars earned so far, for the results
      * @property {number} activeMs time spent answering (feedback pauses excluded)
      * @property {number} limitMs
      * @property {number} remainingMs
@@ -90,10 +94,10 @@ const Boss = (() => {
         $('boss-hp-fill').style.width = `${(hp / battle.maxHp) * 100}%`;
         $('boss-hp-text').textContent = `${hp} / ${battle.maxHp} HP`;
         const hearts = $('boss-hearts');
-        hearts.innerHTML = Array.from({ length: MAX_HEARTS }, (_, i) =>
+        hearts.innerHTML = (battle.shieldUp ? '<span class="boss-heart">🛡️</span>' : '') + Array.from({ length: MAX_HEARTS }, (_, i) =>
             `<span class="boss-heart${i < battle.hearts ? '' : ' lost'}">${i < battle.hearts ? '❤️' : '🖤'}</span>`
         ).join('');
-        hearts.setAttribute('aria-label', `${battle.hearts} of ${MAX_HEARTS} hearts left`);
+        hearts.setAttribute('aria-label', `${battle.hearts} of ${MAX_HEARTS} hearts left${battle.shieldUp ? ' and a shield' : ''}`);
     }
 
     /** @param {{name: string, emoji: string}} speaker @param {string} text */
@@ -240,15 +244,6 @@ const Boss = (() => {
         if (autoMs) battle.advanceTimer = setTimeout(go, autoMs);
     }
 
-    /** Highlight the right choice after a miss so she sees it on the question itself. */
-    function revealCorrect(question) {
-        const label = Engine.describeAnswer(question);
-        document.querySelectorAll('#exercise-body .btn-answer').forEach(btn => {
-            const own = btn.dataset.label || '';
-            if (own === label || (question.type === 'true-false' && own.startsWith(label))) btn.classList.add('correct');
-        });
-    }
-
     /**
      * @param {boolean} isCorrect
      * @param {AnswerValue} userAnswer
@@ -265,8 +260,11 @@ const Boss = (() => {
             battle.custom.record(isCorrect, usedMs, question, userAnswer);
         } else {
             Adaptive.recordDailyQuestion(isCorrect);
-            if (isCorrect) Adaptive.recordCorrect(battle.skillId, battle.unit.id, true);
-            else Adaptive.recordWrong(battle.skillId, battle.unit.id, userAnswer, question, true);
+            if (!isCorrect) {
+                Adaptive.recordWrong(battle.skillId, battle.unit.id, userAnswer, question, true);
+            } else if (Adaptive.recordCorrect(battle.skillId, battle.unit.id, true).newlyMastered) {
+                battle.earned.push({ label: `🏅 Mastered: ${SkillNames[battle.skillId]}`, stars: Rewards.earn(Rewards.STARS.skillMastered) });
+            }
         }
 
         if (!isCorrect) {
@@ -314,11 +312,13 @@ const Boss = (() => {
 
     /** @param {string} title @param {ExerciseQuestion} question */
     function loseHeart(title, question) {
-        battle.hearts--;
+        const blocked = battle.shieldUp;
+        if (blocked) battle.shieldUp = false;
+        else battle.hearts--;
         AudioManager.hurt();
         animateAttack();
         renderHud();
-        revealCorrect(question);
+        Engine.revealChoice(question);
         const answer = `✅ The answer was <b>${escape(Engine.describeAnswer(question))}</b>.`;
         const detail = question.hint3 ? `${answer} ${question.hint3}` : answer;
         if (battle.hearts <= 0) {
@@ -327,8 +327,9 @@ const Boss = (() => {
             feedback({ kind: 'incorrect', icon: '💔', text: title, detail, button: 'See results', onNext: () => finish(false) });
             return;
         }
-        say(battle.boss, Story.bossAttackLine());
-        feedback({ kind: 'incorrect', icon: '💔', text: title, detail, button: 'Next ⚔️' });
+        if (blocked) say(battle.guide, 'Phew! Your shield took that hit!');
+        else say(battle.boss, Story.bossAttackLine());
+        feedback({ kind: 'incorrect', icon: blocked ? '🛡️' : '💔', text: blocked ? `${title} Your shield blocked it!` : title, detail, button: 'Next ⚔️' });
     }
 
     function showIntro() {
@@ -353,6 +354,10 @@ const Boss = (() => {
                 ${bestMs
                     ? `<div class="boss-intro-record">🏆 Your best time: <b>${formatMs(bestMs)}</b> — can you beat it?</div>`
                     : ''}
+                ${b.custom ? '' : `<div class="boss-shield">
+                    <button type="button" class="boss-shield-btn">🛡️ Charge a shield first</button>
+                    <small>A few quick facts. The shield blocks one hit!</small>
+                </div>`}
                 <button type="button" class="btn btn-start boss-fight-btn">⚔️ FIGHT!</button>
             </div>`;
         $('screen-exercise').appendChild(intro);
@@ -366,7 +371,39 @@ const Boss = (() => {
             Engine.setAnswerInterceptor(onAnswer);
             nextQuestion();
         });
+        intro.querySelector('.boss-shield-btn')?.addEventListener('click', () => {
+            AudioManager.click();
+            const card = intro.querySelector('.boss-intro-card');
+            const charge = document.createElement('div');
+            charge.className = 'shield-charge';
+            card.classList.add('charging');
+            card.appendChild(charge);
+            FactDash.chargeShield(charge, earned => {
+                if (!battle || battle !== b) return;
+                b.shielded = b.shieldUp = true;
+                b.earned.push(...earned);
+                charge.remove();
+                card.classList.remove('charging');
+                intro.querySelector('.boss-shield').innerHTML = '<b>🛡️ Shield charged!</b> <small>It blocks one hit.</small>';
+                renderHud();
+                AudioManager.star();
+                btn.focus();
+            });
+        });
         setTimeout(() => btn.focus(), 60);
+    }
+
+    /**
+     * Stars for a win: the first one against this boss, or a rematch in a new best time.
+     * @param {{name: string}} boss
+     * @param {{firstWin: boolean, newRecord: boolean}} result
+     */
+    function payWin(boss, { firstWin, newRecord }) {
+        const { bossFirstWin, bossBestTime } = Rewards.STARS;
+        return [{
+            label: firstWin ? `⚔️ First win against ${boss.name}` : '⏱️ New best time',
+            stars: Rewards.earn(firstWin ? bossFirstWin : newRecord ? bossBestTime : 0)
+        }];
     }
 
     // --- Results ---------------------------------------------------------
@@ -375,15 +412,16 @@ const Boss = (() => {
      * @param {Battle} b
      * @param {boolean} won
      * @param {{firstWin: boolean, newRecord: boolean, previousBestMs: number|null}} result
-     * @param {MathUnit|null} unlockedNext
+     * @param {MathUnit[]} opened units this battle opened
      */
-    function renderResults(b, won, result, unlockedNext) {
+    function renderResults(b, won, result, opened) {
         const content = $('results-content');
         const world = Story.world(b.grade);
         const units = App.getUnitsForGrade(b.grade);
         const record = Adaptive.getBoss(b.unit.id);
         const chapterNumber = units.findIndex(u => u.id === b.unit.id) + 1;
         const collected = Adaptive.countBossWins(units.map(u => u.id));
+        const openedHTML = opened.map(unit => `<div class="boss-unlock">🔓 <b>${escape(unit.title)}</b> is open!</div>`).join('');
 
         if (won) {
             const flawless = b.hearts === MAX_HEARTS;
@@ -408,7 +446,8 @@ const Boss = (() => {
                             <h3>Chapter ${chapterNumber}: ${escape(b.boss.chapter.title)}</h3>
                             <p>${escape(b.boss.chapter.text)}</p>
                         </div>` : ''}
-                    ${unlockedNext ? `<div class="boss-unlock">🔓 <b>${escape(unlockedNext.title)}</b> is now unlocked!</div>` : ''}
+                    ${openedHTML}
+                    ${Rewards.earnedHTML(b.earned)}
                     <div class="results-buttons">
                         <button class="btn btn-boss" onclick="Boss.start('${b.unit.id}')">⚔️ Rematch — beat your time</button>
                         <button class="btn btn-success" onclick="App.showMap()">🗺️ Back to Map</button>
@@ -424,8 +463,10 @@ const Boss = (() => {
                     <div class="boss-hp boss-hp-result"><div class="boss-hp-fill" style="width:${(Math.max(0, b.hp) / b.maxHp) * 100}%"></div><span class="boss-hp-text">${Math.max(0, b.hp)} / ${b.maxHp} HP left</span></div>
                     <div class="guide-bubble static">
                         <span class="guide-emoji" aria-hidden="true">${b.guide.emoji}</span>
-                        <div class="guide-text"><b>${escape(b.guide.name)}:</b> ${damage >= b.maxHp / 2 ? "So close! One more try and that boss is toast." : 'Bosses are tough! A practice round will power you up.'} 💪</div>
+                        <div class="guide-text"><b>${escape(b.guide.name)}:</b> ${damage >= b.maxHp / 2 ? 'So close!' : 'Bosses are tough!'} ${b.shielded ? 'A practice round will make you even stronger.' : 'Charge a 🛡️ shield before the next battle. It blocks one hit!'} 💪</div>
                     </div>
+                    ${openedHTML}
+                    ${b.earned.some(line => line.stars > 0) ? Rewards.earnedHTML(b.earned) : ''}
                     <div class="results-buttons">
                         <button class="btn btn-boss" onclick="Boss.start('${b.unit.id}')">⚔️ Try Again</button>
                         <button class="btn btn-primary" onclick="App.startUnit('${b.unit.id}')">📚 Practice Round</button>
@@ -462,15 +503,8 @@ const Boss = (() => {
         }
 
         const result = Adaptive.recordBossResult(b.unit.id, { won, ms: b.activeMs, hearts: b.hearts });
-        let unlockedNext = null;
-        if (won) {
-            // Beating a boss also opens the next unit in that world
-            const units = App.getUnitsForGrade(b.grade);
-            const next = units[units.findIndex(u => u.id === b.unit.id) + 1];
-            if (next && Adaptive.unlockUnit(next.id)) unlockedNext = next;
-        }
-
-        renderResults(b, won, result, unlockedNext);
+        b.earned.push(...payWin(b.boss, result));
+        renderResults(b, won, result, Adaptive.checkUnlocks(App.getAllUnits()));
         App.showScreen('screen-results'); // also tears down the battle (see stop)
 
         if (won) {
@@ -514,7 +548,7 @@ const Boss = (() => {
         stop();
         battle = /** @type {Battle} */ ({
             unit: null, grade: '3rd', exercises: [], deck: [], lastIndex: -1, custom: null,
-            maxHp: BOSS_HP, hearts: MAX_HEARTS,
+            maxHp: BOSS_HP, hearts: MAX_HEARTS, shielded: false, shieldUp: false, earned: [],
             activeMs: 0, limitMs: TIME_CHOICE_MS, remainingMs: TIME_CHOICE_MS, lastTick: 0, lastWarnSecond: null,
             timerId: null, advanceTimer: null, token: 0,
             question: null, skillId: null, over: false, correct: 0, crits: 0,
@@ -538,6 +572,7 @@ const Boss = (() => {
         BOSS_HP,
         MAX_HEARTS,
         formatMs,
+        payWin,
 
         /** @param {string} unitId */
         start(unitId) {
